@@ -1,0 +1,164 @@
+---
+title: "Final Figures - SOX11 defned pos/neg by hyperion"
+author: "Daniel Nilsson"
+format:
+  html:
+    toc: true
+    embed-resources: true
+    toc-depth: 7
+    toc_float: true
+    toc-location: left
+    code-fold: true
+    warning: false
+    message: false
+    fig-width: 10
+    fig-height: 10 
+    
+    
+editor: visual
+---
+
+# Load libraries
+
+```{r}
+library(readxl)
+library(cowplot)
+library(ggplot2)
+library(tidyverse)
+library(RColorBrewer)
+library(patchwork)
+library(stringr)
+library(limma)
+library(ggforce)
+library(clusterProfiler)
+library(enrichplot)
+library(stats)
+library(org.Hs.eg.db)
+library(svglite)
+library(extrafont)
+library(EnhancedVolcano)
+library(openxlsx)
+
+loadfonts(device = "pdf", quiet = TRUE)
+theme_set(theme_bw(base_size = 16, base_family = "Arial"))
+```
+
+# load data
+
+```{r, fig.width = 15}
+
+load("../../../result/GeoMx_Hyperion/Core_level/Differential_expression_02/SOX11_pos_06112025/limma_voom_fits.RData")
+
+load("../../../data/genelists.RData")
+
+
+CD20.df <- topTable(efit_CD20, coef="low_vs_high", number=Inf, sort.by="P") 
+CD20.df <- CD20.df[rownames(CD20.df) %in% cd20_merged_df$gene, ]
+
+```
+
+# Figures
+
+## Volcano plot
+
+```{r}
+outdir <- "../../../result/Figure_3_Sox11"
+```
+
+```{r}
+
+
+pv1 <- EnhancedVolcano(CD20.df,
+                lab = CD20.df$HUGOSymbol,
+                labFace = "italic",
+                       x = 'logFC',
+                       y = 'adj.P.Val',  # or 'P.Value' for unadjusted p-values
+                       title = NULL,
+                       subtitle = NULL,
+                       pCutoff = 0.05,
+                       FCcutoff = 0.3,
+                       pointSize = 3,
+                       labSize = 5, 
+                       max.overlaps = 20,
+                       col = c('darkgrey', 'darkgrey', 'darkgrey', 'red'),
+                       #selectLab = rownames(results_label)[1:label_top],  # Label top genes
+                       drawConnectors = TRUE,
+                       widthConnectors = 0.5,
+                       colConnectors = 'grey30',
+                       legendLabSize = 10,
+                       legendIconSize = 3.0,
+                       gridlines.major = FALSE,
+                       gridlines.minor = FALSE,
+                       border = 'full',
+                       borderWidth = 0.5,
+                       caption = NULL,
+                       ylim = max(CD20.df$adj.P.Val),
+                       xlim = c(-1., 1.),
+                       borderColour = 'black',
+                legendLabels = c('', '', 'Not significant', 'Significant'),
+    legendPosition = 'right') +
+  guides(color = guide_legend(override.aes = list(alpha = c(0, 0, 1, 1))))
+
+
+png(file.path(outdir, paste0("11052026/SOX11_VP_de_CD20.png")), width = 8, height = 5, units = "in", res = 300)
+print(pv1)
+dev.off()
+
+
+ggsave(file.path(outdir, paste0("11052026/SOX11_VP_de_CD20.pdf")), width = 8, height = 5)
+
+pv1
+```
+
+## ORA
+
+```{r, fig.height=10, fig.width=10}
+load("../../../result/Preprocess_01/unfiltered_final_data_03.RData")
+geneUni <- rownames(spe)
+
+pos <- CD20.df %>% dplyr::filter(adj.P.Val < 0.05 & logFC > 0.) %>% rownames()
+neg<- CD20.df %>% dplyr::filter(adj.P.Val < 0.05 & logFC <  0.) %>% rownames()
+
+
+
+compare_result <- compareCluster(
+  geneCluster = list(Low = pos, High = neg),
+  fun = "enrichGO",
+  OrgDb = "org.Hs.eg.db",
+  keyType = "SYMBOL",
+  ont = "BP",
+  pAdjustMethod = "BH", universe = geneUni
+)
+
+p1 <- enrichplot::dotplot(compare_result, showCategory = 5)
+p2 <- enrichplot::cnetplot(compare_result, 
+                           showCategory = 5, node_label = "category") +
+  geom_cnet_label(
+    node_label = "item",
+    fontface   = "italic"
+  ) 
+
+
+pdf(file.path(outdir, paste0("11052026/SOX11_dotplot_CD20_foldchange_threshold_00.pdf")), width = 6, height = 6)
+p1 + labs(x = bquote("Sox11"^"lo" * "/" * "Sox11"^"high")) 
+dev.off()
+
+
+
+pdf(file.path(outdir, paste0("11052026/SOX11_cnet_CD20_foldchange_threshold_00.pdf")), width = 8, height =8)
+p2 + scale_fill_manual(
+  name   = bquote("Sox11"^"lo" * "/" * "Sox11"^"high"),
+  values = scales::hue_pal()(length(unique(as.data.frame(compare_result)$Cluster)))
+) 
+dev.off()
+
+
+
+svglite(file.path(outdir, paste0("11052026/SOX11_cnet_CD20_foldchange_threshold_00.svg")), width = 8, height =8)
+p2 + scale_fill_manual(
+  name   = bquote("Sox11"^"lo" * "/" * "Sox11"^"high"),
+  values = scales::hue_pal()(length(unique(as.data.frame(compare_result)$Cluster)))
+) 
+dev.off()
+
+```

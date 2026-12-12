@@ -1,0 +1,241 @@
+---
+title: "Differential Expression Analysis - ROIs and CCA score - export DE to tables"
+author: "Daniel Nilsson"
+format:
+  html:
+    toc: true
+    embed-resources: true
+    toc-depth: 7
+    toc_float: true
+    toc-location: left
+    code-fold: true
+    warning: false
+    message: false
+    fig-width: 10
+    fig-height: 10 
+    
+    
+editor: visual
+---
+
+# Load libraries
+
+```{r message=FALSE, warning=FALSE}
+library(tidyverse) 
+library(standR) 
+library(limma)
+library(openxlsx)
+```
+
+# Load data
+
+```{r}
+load("../../../data/genelists.RData")
+load( "../../../result/GeoMx_Hyperion/Core_level/Differential_expression_02/CCA/limma_voom_fits_ROI_CD20.RData")
+
+```
+
+```{r}
+
+colnames(efit_CD20$coefficients)
+
+colnames(efit_CD20_one_vs_all$coefficients)
+```
+
+# Tables
+
+```{r include=TRUE}
+
+
+excel_file <- "../../../result/Supplementary/tables/CCA/DE_CD20_tables.xlsx"
+
+
+# load workbook
+wb <- createWorkbook()
+existing_sheets <- names(wb)
+  
+  
+models <- list(
+  CD20 = efit_CD20
+)
+
+filter.list <- list(
+  CD20 = cd20_merged_df$gene
+)
+
+coefs <- c("High_vs_Middle", "High_vs_Low", "Middle_vs_Low" )
+
+for (i in seq_along(models)) {
+
+  for (coef in coefs) {
+    #save loadings
+    de_results_BvT <- topTable(models[[i]], coef=coef, number=Inf, sort.by="P")
+    
+    segname <- names(models)[i]
+    de_results_BvT[rownames(de_results_BvT) %in% filter.list[[segname]], ]  
+    
+    
+    #just grab the p val columns
+    df <- de_results_BvT %>% dplyr::select(logFC, AveExpr, P.Value, adj.P.Val) %>% round(5)
+    
+    segment <- names(models)[i]
+    
+    segmentName <- segment
+    
+    sheet_name <- paste0(segmentName, "-CCA-", coef) 
+    sheet_name <- paste0("DEA - ", sheet_name)
+    
+    if(sheet_name %in% existing_sheets) {
+      cat("Removing existing sheet:", sheet_name, "\n")
+      removeWorksheet(wb, sheet_name)
+    }
+    
+    # Add new sheet
+    cat("Adding sheet:", sheet_name, "\n")
+    addWorksheet(wb, sheet_name)
+    
+    # Prepare and write data
+    df_export <- data.frame(
+      Feature = rownames(df),
+      df,
+      stringsAsFactors = FALSE
+    )
+    
+    # Write data
+    writeData(wb, sheet_name, df_export, startRow = 3, startCol = 1)
+    
+    # Add title
+    writeData(wb, sheet_name, 
+              "Table X", 
+              startRow = 1, startCol = 1)
+    
+    writeData(wb, sheet_name, 
+              "Description", 
+              startRow = 2, startCol = 1)
+      
+    writeData(wb, sheet_name, 
+              paste0("Differential Expression Analysis - CCA - Segment: ", segment, " Contrast: ", coef), 
+              startRow = 2, startCol = 2)
+    
+    # Format headers
+    addStyle(wb, sheet_name,
+             style = createStyle(textDecoration = "bold", 
+                               fgFill = "#D3D3D3",
+                               border = "TopBottomLeftRight"),
+             rows = 3, cols = 1:ncol(df_export))
+    
+    
+    # Auto-adjust column widths
+    setColWidths(wb, sheet_name, 
+                 cols = c(1, 1:ncol(df_export)), 
+                 widths = "auto")
+    
+    # Format
+    addStyle(wb, sheet_name,
+             style = createStyle(textDecoration = "bold", 
+                               fgFill = "#D3D3D3"),
+             rows = 1, cols = 1:ncol(df_export))
+    
+    setColWidths(wb, sheet_name, cols = 1:ncol(df_export), widths = "auto")
+
+  } 
+}
+
+  
+models <- list(
+  CD20 = efit_CD20_one_vs_all
+)
+
+filter.list <- list(
+  CD20 = cd20_merged_df$gene,
+  `CTA-Global` = c(cd20_merged_df$gene, cd3_merged_df$gene, cd8_merged_df$gene)
+)
+
+coefs <- c("Low_vs_Others")
+
+for (i in seq_along(models)) {
+
+  for (coef in coefs) {
+    #save loadings
+    de_results_BvT <- topTable(models[[i]], coef=coef, number=Inf, sort.by="P")
+    
+    segname <- names(models)[i]
+
+    de_results_BvT <- de_results_BvT[rownames(de_results_BvT) %in% filter.list[[segname]], ]  
+    
+    
+    #just grab the p val columns
+    df <- de_results_BvT %>% dplyr::select(logFC, AveExpr, P.Value, adj.P.Val) %>% round(5)
+    
+    segment <- names(models)[i]
+    
+    segmentName <- segment
+    
+    sheet_name <- paste0(segmentName, "-CCA-", coef) 
+    sheet_name <- paste0("DEA - ", sheet_name)
+    
+    if(sheet_name %in% existing_sheets) {
+      cat("Removing existing sheet:", sheet_name, "\n")
+      removeWorksheet(wb, sheet_name)
+    }
+    
+    # Add new sheet
+    cat("Adding sheet:", sheet_name, "\n")
+    addWorksheet(wb, sheet_name)
+    
+    # Prepare and write data
+    df_export <- data.frame(
+      Feature = rownames(df),
+      df,
+      stringsAsFactors = FALSE
+    )
+    
+    # Write data
+    writeData(wb, sheet_name, df_export, startRow = 3, startCol = 1)
+    
+    # Add title
+    writeData(wb, sheet_name, 
+              "Table X", 
+              startRow = 1, startCol = 1)
+    
+    writeData(wb, sheet_name, 
+              "Description", 
+              startRow = 2, startCol = 1)
+      
+    writeData(wb, sheet_name, 
+              paste0("Differential Expression Analysis - CCA - Segment: ", segment, " Contrast: ", coef), 
+              startRow = 2, startCol = 2)
+    
+    # Format headers
+    addStyle(wb, sheet_name,
+             style = createStyle(textDecoration = "bold", 
+                               fgFill = "#D3D3D3",
+                               border = "TopBottomLeftRight"),
+             rows = 3, cols = 1:ncol(df_export))
+    
+    
+    # Auto-adjust column widths
+    setColWidths(wb, sheet_name, 
+                 cols = c(1, 1:ncol(df_export)), 
+                 widths = "auto")
+    
+    # Format
+    addStyle(wb, sheet_name,
+             style = createStyle(textDecoration = "bold", 
+                               fgFill = "#D3D3D3"),
+             rows = 1, cols = 1:ncol(df_export))
+    
+    setColWidths(wb, sheet_name, cols = 1:ncol(df_export), widths = "auto")
+
+  } 
+}
+
+# Save workbook
+saveWorkbook(wb, excel_file, overwrite = TRUE)
+```
+
+# Session info
+
+```{r}
+sessionInfo()
+```

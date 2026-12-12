@@ -1,0 +1,771 @@
+---
+title: "DIABLO - Downstream/Figures TME subtypes"
+format:
+  html:
+    toc: true
+    embed-resources: true
+    toc-depth: 7
+    toc_float: true
+    toc-location: left
+    code-fold: true
+    warning: false
+    message: false
+    fig-width: 10
+    fig-height: 10 
+    
+    
+editor: visual
+---
+
+# Load libraries
+
+```{r}
+rm(list = ls())
+library(mixOmics)
+library(tidyverse)
+library(rsample)
+library(DT)
+library(writexl)
+library(patchwork)
+library(gridExtra)
+library(extrafont)
+library(flextable)
+library(officer)
+library(openxlsx)
+library(svglite)
+library(ggpubr)
+library(ggsignif)
+library(cowplot)
+library(ggrepel)
+library(ggforce)
+
+loadfonts(device = "pdf", quiet = TRUE)
+theme_set(theme_bw(base_size = 16, base_family = "Arial"))
+```
+
+### Load datasets
+
+```{r}
+#Dataset
+load("../../../../result/GeoMx_Hyperion/Core_level/DIABLO_05/Datasets_01/dataset_core_subtypes_without_bulk_complete_unfiltered_27012026.RData")
+load("../../../../result/GeoMx_Hyperion/Core_level/DIABLO_05/Tuned_models_02/tuned_model_subtypes_complete_without_bulk_10_50_unfiltered_27012026.RData")
+
+BPPARAM <- BiocParallel::SnowParam(workers = parallel::detectCores()-1)
+
+```
+
+### Design matrix
+
+```{r}
+#design matrix
+# for square matrix filled with 0.1s
+design <- matrix(0.1, ncol = length(X), nrow = length(X), 
+                dimnames = list(names(X), names(X))) %>% as.data.frame()
+
+diag(design) <- 0
+
+design <- design %>% as.matrix()
+
+design
+```
+
+```{r include=FALSE}
+
+
+list.keepX <- list(
+                   CD3 = tune.diablo$choice.keepX$CD3[1],
+                   CD8 = tune.diablo$choice.keepX$CD8[1],
+                   CD20 = tune.diablo$choice.keepX$CD20[1])
+
+ncomp <- 1 
+
+
+final.diablo <- block.splsda(X = X, Y = as.factor(y$TIME),
+                               ncomp = ncomp, max.iter = 200, design = design,
+                               keepX = list.keepX
+                              ) 
+```
+
+# Figure 2A
+
+```{r}
+
+res <- final.diablo
+blocks <- setdiff(names(res$variates), "Y")  # drop outcome block if present
+
+df_all <- do.call(rbind, lapply(blocks, function(b) {
+  data.frame(
+    comp1 = res$variates[[b]][, "comp1"],
+    sample = rownames(res$variates[[b]]),
+    Y = res$Y,
+    block = b
+  )
+}))
+
+lvls <- levels(res$Y)
+my_comparisons <- combn(lvls, 2, simplify = FALSE)
+
+p <- ggplot(df_all, aes(x = Y, y = comp1, fill = Y)) +
+  geom_boxplot(width = 0.6) +
+  facet_wrap(~block, nrow = 1) +
+  stat_compare_means(comparisons = my_comparisons,
+                      method = "wilcox.test",
+                      label = "p.signif",
+                      hide.ns = TRUE) +
+  labs(
+       x = NULL, y = "Component 1") +
+    scale_fill_manual(values = c("#D62C42", "#3F76AB", "#569F44")) +
+
+  theme_classic()
+
+
+p
+svglite::svglite("../../../../result/Figure_2_DIABLO/figure_2A_only_comp1.svg", height = 3.5*1.2, width = 7)
+p
+dev.off()
+
+```
+
+```{r include=FALSE}
+
+
+list.keepX <- list(
+                   CD3 = tune.diablo$choice.keepX$CD3[1:2],
+                   CD8 = tune.diablo$choice.keepX$CD8[1:2],
+                   CD20 = tune.diablo$choice.keepX$CD20[1:2])
+
+ncomp <- 2 #for plotting QC
+final.diablo <- block.splsda(X = X, Y = as.factor(y$TIME),
+                               ncomp = ncomp, max.iter = 200, design = design,
+                               keepX = list.keepX
+                             ) 
+```
+
+# Effect size supplementary tables 2.X
+
+```{r}
+selected_features <- selectVar(final.diablo, comp = 1)
+
+library(bootES)
+
+# Extract feature names robustly from either:
+# 1. raw selectVar() output
+# 2. a character vector/list of feature names
+get_selected_names <- function(x) {
+
+    # Raw selectVar() block
+    if (is.list(x) && !is.null(x$name)) {
+        return(as.character(unlist(x$name, use.names = FALSE)))
+    }
+
+    # Already a character vector
+    if (is.character(x)) {
+        return(x)
+    }
+
+    # List of individual feature names
+    if (is.list(x)) {
+        return(as.character(unlist(x, use.names = FALSE)))
+    }
+
+    as.character(x)
+}
+
+
+calculate_effects_bootES <- function(
+    X,
+    Y,
+    selected_features,
+    target_class = "C",
+    R = 2000,
+    ci_type = "bca"
+) {
+
+    Y <- factor(Y)
+
+    if (!target_class %in% levels(Y)) {
+        stop("target_class is not present in Y.")
+    }
+
+    other_classes <- setdiff(levels(Y), target_class)
+
+    results <- list()
+    k <- 1
+
+    for (block in names(selected_features)) {
+
+        features <- get_selected_names(
+            selected_features[[block]]
+        )
+
+        for (feature in features) {
+
+            if (!feature %in% colnames(X[[block]])) {
+                warning(
+                    "Feature '", feature,
+                    "' not found in block '", block, "'. Skipping."
+                )
+                next
+            }
+
+            values <- as.numeric(X[[block]][, feature])
+
+            for (other_class in other_classes) {
+
+                # Only retain the two groups being compared
+                keep <- Y %in% c(target_class, other_class) &
+                        is.finite(values)
+
+                df_tmp <- data.frame(
+                    value = values[keep],
+                    group = droplevels(Y[keep])
+                )
+
+                # Explicitly define C - other_class
+                # Therefore:
+                #   positive g = higher in C
+                #   negative g = lower in C
+                contrast_vec <- c(1, -1)
+                names(contrast_vec) <- c(
+                    target_class,
+                    other_class
+                )
+
+                fit <- bootES(
+                    data = df_tmp,
+                    data.col = "value",
+                    group.col = "group",
+                    contrast = contrast_vec,
+                    effect.type = "hedges.g",
+                    R = R,
+                    ci.type = ci_type,
+                    ci.conf = 0.95
+                )
+
+                results[[k]] <- data.frame(
+                    block = block,
+                    feature = feature,
+
+                    group1 = target_class,
+                    group2 = other_class,
+
+                    n1 = sum(df_tmp$group == target_class),
+                    n2 = sum(df_tmp$group == other_class),
+
+                    mean1 = mean(
+                        df_tmp$value[df_tmp$group == target_class]
+                    ),
+                    mean2 = mean(
+                        df_tmp$value[df_tmp$group == other_class]
+                    ),
+
+                    hedges_g = as.numeric(fit$t0),
+                    ci_lower = as.numeric(fit$bounds[1]),
+                    ci_upper = as.numeric(fit$bounds[2])
+                )
+
+                k <- k + 1
+            }
+        }
+    }
+
+    do.call(rbind, results)
+}
+
+selected_features <- selectVar(
+    final.diablo,
+    comp = 1
+)
+
+effect_results <- calculate_effects_bootES(
+    X = X,
+    Y = y$TIME,
+    selected_features = selected_features,
+    target_class = "M2-rich",
+    R = 2000
+)
+
+
+effect_results$effect_ci <- sprintf(
+    "g = %.2f, 95%% CI %.2f–%.2f",
+    effect_results$hedges_g,
+    effect_results$ci_lower,
+    effect_results$ci_upper
+)
+```
+
+```{r}
+ppt_table_CD20 <- effect_results %>%
+    filter(block == "CD20") %>%
+    mutate(
+        Contrast = paste(group1, "vs", group2),
+        effect = sprintf("%.2f", hedges_g),
+        CI = sprintf("%.2f to %.2f", ci_lower, ci_upper)
+    ) %>%
+    dplyr::select(
+        Gene = feature,
+        Block = block,
+        Contrast,
+        effect,
+        CI
+    ) %>%
+    pivot_wider(
+        names_from = Contrast,
+        values_from = c(effect, CI)
+    )
+
+
+ppt_table_CD3 <- effect_results %>%
+    filter(block == "CD3") %>%
+    mutate(
+        Contrast = paste(group1, "vs", group2),
+        effect = sprintf("%.2f", hedges_g),
+        CI = sprintf("%.2f to %.2f", ci_lower, ci_upper)
+    ) %>%
+    dplyr::select(
+        Gene = feature,
+        Block = block,
+        Contrast,
+        effect,
+        CI
+    ) %>%
+    pivot_wider(
+        names_from = Contrast,
+        values_from = c(effect, CI)
+    )
+
+
+
+ppt_table_CD8 <- effect_results %>%
+    filter(block == "CD8") %>%
+    mutate(
+        Contrast = paste(group1, "vs", group2),
+        effect = sprintf("%.2f", hedges_g),
+        CI = sprintf("%.2f to %.2f", ci_lower, ci_upper)
+    ) %>%
+    dplyr::select(
+        Gene = feature,
+        Block = block,
+        Contrast,
+        effect,
+        CI
+    ) %>%
+    pivot_wider(
+        names_from = Contrast,
+        values_from = c(effect, CI)
+    )
+
+
+ft_CD20 <- flextable(ppt_table_CD20) %>%
+    theme_vanilla() %>%
+    bold(part = "header") %>%
+    align(align = "center", part = "all") %>%
+    align(j = "Gene", align = "left") %>%
+    autofit()
+
+ft_CD3 <- flextable(ppt_table_CD3) %>%
+    theme_vanilla() %>%
+    bold(part = "header") %>%
+    align(align = "center", part = "all") %>%
+    align(j = "Gene", align = "left") %>%
+    autofit()
+
+ft_CD8 <- flextable(ppt_table_CD8) %>%
+    theme_vanilla() %>%
+    bold(part = "header") %>%
+    align(align = "center", part = "all") %>%
+    align(j = "Gene", align = "left") %>%
+    autofit()
+
+
+wb <- createWorkbook()
+addWorksheet(wb, "effect_size_CD20")
+writeData(wb, "effect_size_CD20", ft_CD20$body$dataset)
+
+addWorksheet(wb, "effect_size_CD3")
+writeData(wb, "effect_size_CD3", ft_CD3$body$dataset)
+
+
+addWorksheet(wb, "effect_size_CD8")
+writeData(wb, "effect_size_CD8", ft_CD8$body$dataset)
+
+
+saveWorkbook(wb, "../../../../result/Figure_2_DIABLO/supps/effect_size_diablo.xlsx", overwrite = TRUE)
+
+
+```
+
+# Save loadings Supplementary tables 2.X
+
+## Component 1
+
+```{r include=FALSE, eval=FALSE}
+#save stability and loadings
+loadings <- selectVar(final.diablo, comp = 1) 
+
+
+
+excel_file <- "../../../../result/Figure_2_DIABLO/supps/supplementary_diablo_loadings.xlsx"
+
+# load workbook
+wb <- loadWorkbook(excel_file)
+existing_sheets <- names(wb)
+
+# Loop through each dataframe and add as sheet
+for(i in 1:length(loadings[-4])) {
+  sheet_name <- names(loadings)[i]
+  sheet_name <- paste0("DIABLO (2) loading PC1 - ", sheet_name)
+  df <- loadings[[i]]$value
+  
+  if(sheet_name %in% existing_sheets) {
+    cat("Removing existing sheet:", sheet_name, "\n")
+    removeWorksheet(wb, sheet_name)
+  }
+  
+  # Add new sheet
+  cat("Adding sheet:", sheet_name, "\n")
+  addWorksheet(wb, sheet_name)
+  
+  # Prepare and write data
+  df_export <- data.frame(
+    Feature = rownames(df),
+    df,
+    stringsAsFactors = FALSE
+  )
+
+  colnames(df_export) <- c("Feature", "Loading")
+  
+  # Write data
+  writeData(wb, sheet_name, df_export, startRow = 3, startCol = 1)
+  
+  # Add title
+  writeData(wb, sheet_name, 
+            "Table X", 
+            startRow = 1, startCol = 1)
+
+  writeData(wb, sheet_name, 
+            "Description", 
+            startRow = 2, startCol = 1)
+    
+  writeData(wb, sheet_name, 
+            paste0("DIABLO - Principal Component 1 Loadings for ", names(loadings)[i]), 
+            startRow = 2, startCol = 2)
+
+  # Format headers
+  addStyle(wb, sheet_name,
+           style = createStyle(textDecoration = "bold", 
+                             fgFill = "#D3D3D3",
+                             border = "TopBottomLeftRight"),
+           rows = 3, cols = 1:ncol(df_export))
+  
+  
+  # Auto-adjust column widths
+  setColWidths(wb, sheet_name, 
+               cols = c(1, 1:ncol(df_export)), 
+               widths = "auto")
+  
+  # Format
+  addStyle(wb, sheet_name,
+           style = createStyle(textDecoration = "bold", 
+                             fgFill = "#D3D3D3"),
+           rows = 1, cols = 1:ncol(df_export))
+  
+  setColWidths(wb, sheet_name, cols = 1:ncol(df_export), widths = "auto")
+}
+
+
+# Save workbook
+saveWorkbook(wb, excel_file, overwrite = TRUE)
+```
+
+## Create loading plot
+
+```{r}
+load1 <- final.diablo$loadings$CD3[,1]
+load2 <- final.diablo$loadings$CD3[,2]
+
+df1 <- data.frame(feature=names(load1), Comp1=load1, Comp2=load2, block="CD3")
+
+
+load1 <- final.diablo$loadings$CD8[,1]
+load2 <- final.diablo$loadings$CD8[,2]
+
+df2 <- data.frame(feature=names(load1), Comp1=load1, Comp2=load2, block="CD8")
+
+
+load1 <- final.diablo$loadings$CD20[,1]
+load2 <- final.diablo$loadings$CD20[,2]
+
+df3 <- data.frame(feature=names(load1), Comp1=load1, Comp2=load2, block="CD20")
+
+```
+
+```{r}
+
+# Function to get highest expressing class for each feature in each block
+get_highest_class <- function(block_name, features, X_data, y_classes) {
+  # Get the data matrix for block
+  block_data <- X_data[[block_name]]  
+  
+  # Calculate mean expression for each feature across classes
+  class_means <- sapply(features, function(feature) {
+    if(feature %in% rownames(block_data) || feature %in% colnames(block_data)) {
+      # Get feature data 
+      feature_data <- if(feature %in% rownames(block_data)) {
+        block_data[feature, ]
+      } else {
+        block_data[, feature]
+      }
+      
+      # Calculate mean per class
+      class_averages <- tapply(feature_data, y_classes, mean, na.rm = TRUE)
+      
+      # Return class with highest mean
+      names(class_averages)[which.max(class_averages)]
+    } else {
+      NA
+    }
+  })
+  
+  return(class_means)
+}
+pd <- position_dodge(width = 0.6)
+datasets <- list("CD3" = df1, "CD8" = df2, "CD20" = df3)
+cols <- c("M2-rich"= "#D62C42","Tc-rich"= "#3F76AB", "Tumor-rich"= "#569F44")
+
+PCs.1 <- list()
+for(dataset_name in names(datasets)) {
+  
+  df <- datasets[[dataset_name]]
+  df.filtered.1 <- df %>% filter(abs(Comp1) > 0.15 )
+
+  df.filtered.1$highest_class <- NA
+  df.filtered.1$highest_class[df.filtered.1$block == dataset_name] <- get_highest_class(
+      dataset_name, 
+      df.filtered.1$feature[df.filtered.1$block == dataset_name], 
+      X,  
+      y$TIME   
+    )
+  
+  colnames(df.filtered.1) <- c("feature","Component 1","Component 2","block","highest_class")
+
+  df_long.1 <- df.filtered.1 %>%
+    pivot_longer(cols = c(`Component 1`, `Component 2`),
+                 names_to  = "component",
+                 values_to = "loading") %>%
+    group_by(component)   %>% 
+    filter(loading != 0) %>%
+    ungroup()
+  
+  
+
+  df_long_pc1 <- df_long.1 %>% filter(component == "Component 1")
+
+  
+  df_long_pc1$highest_class <- factor(df_long_pc1$highest_class)
+  df_long_pc1$highest_class_num <- as.numeric(df_long_pc1$highest_class)
+  df_long_pc1 <- df_long_pc1 %>% arrange(highest_class_num)
+  
+  df_long_pc1 <- df_long_pc1 %>%
+    arrange(highest_class_num, loading) %>%         
+    mutate(feature = factor(feature, levels = unique(feature)))
+  
+ pc1 <-  ggplot(df_long_pc1, aes(x = feature, y = loading, color = highest_class)) +
+    geom_linerange(aes(ymin = 0, ymax = loading),
+                   position = pd,
+                   size     = 0.8) +
+    geom_point(position = pd,
+               size     = 2) +
+    coord_flip(clip = "off") +
+    #facet_wrap(~component, scales = "free_x") +
+    labs(x = NULL, y = NULL, title = dataset_name) +
+    theme_classic(base_size = 18) +
+    labs(color = "TME") +
+    scale_color_manual(values = cols) +
+    theme(legend.position = "bottom",
+          plot.margin = margin(5.5, 50, 5.5, 5.5, "pt"))
+ 
+ 
+ PCs.1[[dataset_name]] <- pc1
+
+}
+
+ggarrange(PCs.1$CD3, PCs.1$CD8,PCs.1$CD20, labels = c("A", "B", "C"), ncol = 3,
+          common.legend = TRUE, legend = "bottom", legend.grob = ggpubr::get_legend(PCs.1$CD20))
+
+
+```
+
+```{r}
+pdf("../../../../result/Figure_2_DIABLO/Figure_2B.pdf", height = 5, width = 9*1.2)
+ggarrange(PCs.1$CD20 + theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust=1), axis.text.y = element_text(face = "italic")),
+          PCs.1$CD3 + theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust=1), axis.text.y = element_text(face = "italic")),
+          PCs.1$CD8 + theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust=1), axis.text.y = element_text(face = "italic")) , ncol = 3,
+          common.legend = TRUE, legend = "bottom", legend.grob = ggpubr::get_legend(PCs.1$CD20))
+dev.off()
+```
+
+# Create barplot PC1
+
+## CD3
+
+```{r include=FALSE}
+
+
+loadings <- selectVar(final.diablo, comp = 1) 
+
+#save stability and loadings
+CD3.loadings <- loadings$CD3 %>% as.data.frame() %>% arrange(desc(abs(value.var)))
+
+
+p_pc1_CD3 <- plotMarkers(final.diablo, comp = 1, block = 'CD3', violin = FALSE, markers = CD3.loadings$name[1:10] ) +
+    geom_signif(comparisons = list(c("M2-rich", "Tc-rich"), 
+                                         c("M2-rich", "Tumor-rich"), 
+                                         c("Tc-rich", "Tumor-rich")),
+                      method = "wilcox.test", 
+                      y_position = c(2.5, 3.4, 4.1), vjust = 0.15,
+                      map_signif_level = c("***" = 0.001, "**" = 0.01, "*" = 0.05, "ns" = 1),
+                      textsize =5 , label = "p.format")  +  #label.y = c(3.6, 3.0, 2.4)
+  scale_fill_manual(values = c("#D62C42","#3F76AB", "#569F44")) + 
+  ylim(-4, 4.7) +
+  #theme_bw(base_size = 20) + 
+  theme(axis.title.x = element_text(size = 17),
+    axis.title.y = element_text(size = 17),
+    axis.text.x = element_blank(), #element_text(size = 15)
+    axis.text.y = element_text(size = 16),
+    strip.text = element_text(size = 12),
+    plot.title = element_text(size = 17),
+    legend.title = element_text(size = 13),
+    legend.text = element_text(size =11),
+    legend.position = "none") + ggtitle(NULL)
+
+```
+
+## CD8
+
+```{r include=FALSE}
+#save stability and loadings
+CD8.loadings <- loadings$CD8 %>% as.data.frame() %>% arrange(desc(abs(value.var)))
+
+
+p_pc1_CD8 <- plotMarkers(final.diablo, comp = 1, block = 'CD8', violin = FALSE, markers = CD8.loadings$name[1:10] ) +
+    geom_signif(comparisons = list(c("M2-rich", "Tc-rich"), 
+                                         c("M2-rich", "Tumor-rich"), 
+                                         c("Tc-rich", "Tumor-rich")),
+                      method = "wilcox.test", 
+                      y_position = c(2.5, 3.4, 4.1), vjust = 0.15,
+                      map_signif_level = c("***" = 0.001, "**" = 0.01, "*" = 0.05, "ns" = 1),
+                      textsize =5 , label = "p.format")  +  #label.y = c(3.6, 3.0, 2.4)
+  scale_fill_manual(values = c("#D62C42","#3F76AB", "#569F44")) + 
+  ylim(-4, 4.7) +
+  #theme_bw(base_size = 20) + 
+  theme(axis.title.x = element_text(size = 17),
+    axis.title.y = element_text(size = 17),
+    axis.text.x = element_text(size = 15),
+    axis.text.y = element_text(size = 16),
+    strip.text = element_text(size = 12),
+    plot.title = element_text(size = 17),
+    legend.title = element_text(size = 13),
+    legend.text = element_text(size =11),
+    legend.position = "none") + ggtitle(NULL)
+  
+
+
+```
+
+## CD20
+
+```{r include=T}
+
+#save stability and loadings
+CD20.loadings.neg <- loadings$CD20 %>% as.data.frame() %>% arrange(value.var)
+
+
+p_pc1_CD20.neg <- plotMarkers(final.diablo, comp = 1, block = 'CD20', violin = FALSE, markers = CD20.loadings.neg$name[1:8] ) +
+    geom_signif(comparisons = list(c("M2-rich", "Tc-rich"), 
+                                         c("M2-rich", "Tumor-rich"), 
+                                         c("Tc-rich", "Tumor-rich")),
+                      method = "wilcox.test", 
+                      y_position = c(3.4, 4.1, 4.8), vjust = 0.15,
+                      map_signif_level = c("***" = 0.001, "**" = 0.01, "*" = 0.05, " " = 1),
+                      hide_ns = TRUE,
+                      textsize =5 , label = "p.format")  +  #label.y = c(3.6, 3.0, 2.4)
+  scale_fill_manual(values = c("#D62C42","#3F76AB", "#569F44")) + 
+  ylim(-4, 5.5) +
+  #theme_bw(base_size = 20) + 
+  theme(axis.title.x = element_text(size = 17),
+    axis.title.y = element_text(size = 17),
+    axis.text.x = element_blank(), #element_text(size = 15)
+    axis.text.y = element_text(size = 16),
+    strip.text = element_text(size = 12),
+    plot.title = element_text(size = 17),
+    legend.title = element_text(size = 13),
+    legend.text = element_text(size =11),
+    legend.position = "none") + ggtitle(NULL) 
+
+p_pc1_CD20.neg + theme(  strip.background = element_blank(), strip.text = element_text(face = "italic")) 
+
+svglite("../../../../result/Figure_2_DIABLO/barplot_cd20_neg.svg", height = 3.7, width = 7)
+p_pc1_CD20.neg + theme(  strip.background = element_blank(), strip.text = element_text(face = "italic")) 
+dev.off()
+
+
+pdf("../../../../result/Figure_2_DIABLO/Figure_2C_upper.pdf", height = 4, width = 7)
+p_pc1_CD20.neg + theme(  strip.background = element_blank(), strip.text = element_text(face = "italic")) 
+dev.off()
+```
+
+```{r}
+CD20.loadings.pos <- loadings$CD20 %>% as.data.frame() %>% arrange(desc(value.var))
+
+
+p_pc1_CD20.pos <- plotMarkers(final.diablo, comp = 1, block = 'CD20', violin = FALSE, markers = CD20.loadings.pos$name[1:8] ) +
+    geom_signif(comparisons = list(c("M2-rich", "Tc-rich"), 
+                                         c("M2-rich", "Tumor-rich"), 
+                                         c("Tc-rich", "Tumor-rich")),
+                      method = "wilcox.test", 
+                      y_position = c(3.4, 4.1, 4.8), vjust = 0.15,
+                      map_signif_level = c("***" = 0.001, "**" = 0.01, "*" = 0.05, " " = 1),
+                      textsize =5 , label = "p.format")  +  #label.y = c(3.6, 3.0, 2.4)
+  scale_fill_manual(values = c("#D62C42","#3F76AB", "#569F44")) + 
+  ylim(-4, 5.5) +
+  #theme_bw(base_size = 20) + 
+  theme(axis.title.x = element_text(size = 17),
+    axis.title.y = element_text(size = 17),
+    axis.text.x =  element_blank(), #element_text(size = 15),
+    axis.text.y = element_text(size = 16),
+    strip.text = element_text(size = 12),
+    plot.title = element_text(size = 17),
+    legend.title = element_text(size = 13),
+    legend.text = element_text(size =11),
+    legend.position = "none") + ggtitle(NULL)
+
+p_pc1_CD20.pos + theme(  strip.background = element_blank(), strip.text = element_text(face = "italic")) 
+
+svglite("../../../../result/Figure_2_DIABLO/barplot_cd20_pos.svg", height = 3.7, width = 7)
+p_pc1_CD20.pos + theme(  strip.background = element_blank(), strip.text = element_text(face = "italic")) 
+dev.off()
+
+
+pdf("../../../../result/Figure_2_DIABLO/Figure_2C_lower.pdf", height = 4, width = 7)
+p_pc1_CD20.pos + theme(  strip.background = element_blank(), strip.text = element_text(face = "italic")) 
+dev.off()
+
+```
+
+# Supp figure
+
+```{r}
+
+
+png("../../../../result/Figure_2_DIABLO/supps/Final_figure_supp_S7.png", width =11, height = 8, units = "in", res = 600)
+cowplot::plot_grid(p_pc1_CD3, p_pc1_CD8, nrow = 2, labels = c("A", "B"))
+dev.off()
+
+
+svglite("../../../../result/Figure_2_DIABLO/supps/Final_figure_supp_S7.svg", width =11, height = 8)
+cowplot::plot_grid(p_pc1_CD3, p_pc1_CD8, nrow = 2, labels = c("A", "B"))
+dev.off()
+
+
+```

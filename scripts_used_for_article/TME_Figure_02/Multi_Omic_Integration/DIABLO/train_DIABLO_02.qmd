@@ -1,0 +1,181 @@
+---
+title: "DIABLO - Train model"
+format:
+  html:
+    toc: true
+    embed-resources: true
+    toc-depth: 7
+    toc_float: true
+    toc-location: left
+    code-fold: true
+    warning: false
+    message: false
+    fig-width: 10
+    fig-height: 10 
+    
+    
+editor: visual
+---
+
+# Load libraries
+
+```{r}
+rm(list = ls())
+library(mixOmics)
+library(tidyverse)
+BPPARAM <- BiocParallel::SnowParam(workers = parallel::detectCores()-1)
+```
+
+# TIME
+
+## Load the X and y
+
+```{r}
+
+path_datasets <- "../../../../result/GeoMx_Hyperion/Core_level/DIABLO_05/Datasets_01/dataset_core_subtypes_without_bulk_complete_unfiltered_27012026.RData"
+
+
+load(path_datasets)
+```
+
+## Exploration
+
+```{r}
+length(y$TIME)
+y %>%
+  dplyr::count(TIME)
+y$TIME <- as.factor(y$TIME)
+y %>%
+  ggplot(aes(TIME, fill = TIME)) +
+  geom_bar()
+```
+
+Using regular PCA and sPLS
+
+```{r}
+RNGkind(sample.kind = "Rounding")
+set.seed(42)
+
+for (name in names(X)) {
+  x <- X[[name]]
+  
+  
+  x <- x %>% as.data.frame() %>% filter(rowSums(is.na(.)) < ncol(x) - 1)
+  
+  pca.res <- pca(x, scale = T)
+  
+  y_groups <- y[y$PATID %in% rownames(x), ] %>% pull(TIME)
+
+  plotIndiv(pca.res, group = y_groups, 
+            ind.names = F,
+            title = paste0("PCA: ",name))
+}
+
+
+for (name in names(X)) {
+  x <- X[[name]]
+  y_groups <- as.factor(y$TIME)
+  
+  splsda.res <- mixOmics::splsda(x, y_groups, keepX = c(20,20))
+  
+  plotIndiv(splsda.res, group = y_groups, 
+            ind.names = F,
+            title = paste0("sPLSDA: ", name), ellipse = T)
+}
+```
+
+# Design matrix - 0.1
+
+```{r}
+
+design <- matrix(0.1, ncol = length(X), nrow = length(X), 
+                dimnames = list(names(X), names(X))) %>% as.data.frame()
+
+
+diag(design) <- 0
+
+design <- design %>% as.matrix()
+
+design
+```
+
+## Determine number of principal components with overall performance
+
+### Create model with no feature selection
+
+```{r message=FALSE, warning=FALSE}
+result.diablo <- block.splsda(X = X, Y = as.factor(y$TIME),
+                                 ncomp = 3, max.iter = 200, design = design) 
+
+```
+
+### Run cross-validation to determine optimal number of principal components
+
+```{r,warning=FALSE}
+RNGkind(sample.kind = "Rounding")
+set.seed(42)
+result.perf <- perf(result.diablo, nrepeat = 100, folds = 5, BPPARAM = BPPARAM)
+```
+
+### Plot perf
+
+```{r}
+plot(result.perf, overlay = "dist", sd = T)
+```
+
+```{r}
+result.perf$WeightedPredict.error.rate
+
+result.perf$choice.ncomp
+
+
+```
+
+# Tune feature selection
+
+## Tune the features
+
+```{r}
+length(y$PATID)
+
+table(y$TIME)
+```
+
+```{r echo=TRUE, message=FALSE, warning=FALSE, result='hide'}
+RNGkind(sample.kind = "Rounding")
+set.seed(42)
+
+
+list.keepX <- list(
+                   CD3 = seq(10,50,10),
+                   CD8 = seq(10,50,10),
+                   CD20 = seq(10,50,10)
+)
+
+BPPARAM <- BiocParallel::SnowParam(workers = parallel::detectCores()-1)
+
+tune.diablo <- tune.block.splsda(X, as.factor(y$TIME), 
+                               design = design,
+                               ncomp = 2, 
+                               test.keepX = list.keepX,
+                               nrepeat = 30,
+                               max.iter = 200, 
+                               validation = 'Mfold', 
+                               folds = 5, 
+                               dist = "centroids.dist",
+                               progressBar = T,
+                               BPPARAM = BPPARAM) # run in parallel
+
+save(tune.diablo, file = paste0("../../../../result/GeoMx_Hyperion/Core_level/DIABLO_05/Tuned_models_02/tuned_model_subtypes_complete_without_bulk_10_50_unfiltered_27012026.RData"))
+```
+
+## Check selection
+
+```{r}
+tune.diablo$choice.keepX
+tune.diablo$choice.ncomp$ncomp
+```
+
+```{r}
+tune.diablo$error.rate
+```

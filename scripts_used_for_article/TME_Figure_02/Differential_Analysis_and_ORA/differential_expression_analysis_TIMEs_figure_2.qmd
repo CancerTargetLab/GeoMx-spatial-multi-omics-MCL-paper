@@ -1,0 +1,802 @@
+---
+title: "Differential Expression Analysis - COREs and TIMEs figure 2"
+author: "Daniel Nilsson"
+format:
+  html:
+    toc: true
+    embed-resources: true
+    toc-depth: 7
+    toc_float: true
+    toc-location: left
+    code-fold: true
+    warning: false
+    message: false
+    fig-width: 10
+    fig-height: 10 
+    
+    
+editor: visual
+---
+
+# Load libraries
+
+```{r message=FALSE, warning=FALSE}
+library(tidyverse) #data manipulation
+library(SpatialExperiment) #Object used for dtoring data
+library(standR) #workfloew package
+library(edgeR) #dge conversion and possibe filter and normalization
+library(limma) #DE analysis
+library(readxl)
+library(reactable)
+library(reshape2)
+library(patchwork)
+library(EnhancedVolcano)
+library(ggrepel)
+library(svglite)
+library(extrafont)
+
+library(gridExtra)
+library(grid)
+
+
+loadfonts(device = "pdf", quiet = TRUE)
+theme_set(theme_bw(base_size = 16, base_family = "Arial"))
+```
+
+# Load data
+
+```{r}
+load("../../../../result/Preprocess_01/unfiltered_final_data_03.RData")
+load("../../../../data/genelists.RData")
+
+spe
+assays(spe)
+```
+
+# Helpers
+
+```{r}
+plot_volcano <- function(efit, specific_genes, coef="Tr_vs_Tc", plot_unique = FALSE, fdr = 0.05, title = "", bulk = FALSE) {
+  
+  de_results_BvT <- topTable(efit, coef=coef, number=Inf, sort.by="P")
+  
+  #additional functionality for plotting specific genes
+  if(plot_unique == FALSE) {
+    if (bulk == FALSE) {
+      de_genes_toptable_BvT <- topTable(efit, coef = coef, sort.by = "P", n = Inf, p.value = fdr)   
+      de_genes_toptable_BvT <- de_genes_toptable_BvT[rownames(de_genes_toptable_BvT) %in% specific_genes, ]      
+    } else {
+      de_genes_toptable_BvT <- topTable(efit, coef = coef, sort.by = "P", n = Inf, p.value = fdr)   
+      de_genes_toptable_BvT <- de_genes_toptable_BvT[!(rownames(de_genes_toptable_BvT) %in% specific_genes), ]          
+    }
+
+  } else if (plot_unique == TRUE) {
+    de_genes_toptable_BvT <- unique_genes
+    
+  }
+  
+  
+  #If we have no significant genes, just return everything (nothing to plot)
+  if (is_empty(de_genes_toptable_BvT)) {
+    print("No DEGs to visualize")
+    p <- ggplot()  + theme_void()
+  
+  } else {
+  
+  min_logFC <- min(de_results_BvT$logFC, na.rm = TRUE)  #for annotation
+  min_adj.P.Val <- min(de_results_BvT$adj.P.Val, na.rm = TRUE)  #for annotation
+  max_logFC <- max(de_results_BvT$logFC, na.rm = TRUE)  #for annotation
+  
+  #Volcano plot
+  p <- de_results_BvT %>% 
+    mutate(DE = ifelse(logFC > 0 & adj.P.Val < fdr, "UP", 
+                       ifelse(logFC < 0 & adj.P.Val < fdr, "DOWN", "NOT DE")),
+           neg_logP = -log10(adj.P.Val)) %>%  # Add transformed p-value
+    ggplot(aes(x = logFC, y = neg_logP, col = DE)) +  # Use transformed p-value
+    geom_point(shape = 1, size = 1) + 
+    geom_text_repel(data = de_genes_toptable_BvT %>% 
+                      mutate(DE = ifelse(logFC > 0 & adj.P.Val < fdr, "UP", 
+                                         ifelse(logFC < 0 & adj.P.Val < fdr, "DOWN", "NOT DE")),
+                             neg_logP = -log10(adj.P.Val)) %>%
+                      rownames_to_column(), aes(label = rowname), max.overlaps = 15) +
+    theme_bw() +
+    xlab("Log-fold-change") +
+    ylab("-log10 Adjusted p-value") +
+    ggtitle(title) +
+    geom_hline(yintercept = -log10(fdr), linetype = "dashed", color = "black") + # FDR cutoff line
+    annotate("text", x = max_logFC, y = -log10(fdr), 
+             label = paste("FDR =", round(fdr, 4)), vjust = -1, hjust = -0.5) +
+    coord_cartesian(xlim = c(min_logFC, max_logFC), clip = "off") +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "black") +
+    scale_color_manual(values = c("DOWN" = "blue", "NOT DE" = "gray", "UP" = "red")) +
+    theme(text = element_text(size = 15))
+  }
+
+  p 
+}
+
+
+make_design <- function(design, type = "1vs1") {
+  
+  if (type == "1vs1") {
+    
+    contr.matrix <- makeContrasts(
+      Tr_vs_Tc = Tumor.rich - Tc.rich,
+      M2_vs_Tr = M2.rich - Tumor.rich,
+      M2_vs_Tc = M2.rich - Tc.rich,
+      levels = design
+    )
+  } else if (type == "1vsother") {
+
+    contr.matrix <- makeContrasts(
+      M2_vs_Others = M2.rich - (Tumor.rich + Tc.rich)/2,
+      Tc_vs_Others = Tc.rich - (Tumor.rich + M2.rich)/2,
+      Tr_vs_Others = Tumor.rich - (Tc.rich + M2.rich)/2,
+      levels = design
+    )   
+  }
+  
+  
+  return(contr.matrix)
+}
+
+setup_run_data <- function(spe, segment, contr.matrix = "1vs1") {
+  #hard coding some stuff as it will be the same
+  
+  spe.sub <- spe[,spe$SegmentLabel == segment]
+  
+  assay(spe.sub, "count") <- assay(spe.sub, "counts")
+  spe.sub <- spe.sub[, !is.na(spe.sub[["TIME"]]) ] #remove NAs
+  dge <- SE2DGEList(spe.sub)
+      
+  dge_object <- normLibSizes(dge,method="none")  #using CL in voom
+  
+  
+  #Design matrix
+  formula_str <- paste("~ 0 + TIME  + SlideName")
+  design <- model.matrix(as.formula(formula_str), data = dge_object$samples)
+  colnames(design) <- make.names(colnames(design))
+  colnames(design) <- gsub("TIME","",colnames(design))  
+
+  #filter
+  keep <- filterByExpr(dge_object, design=design, 
+                     min.count = 7, min.total.count = 15, large.n = 10, min.prop = 0.7)
+  dge_all <- dge_object[keep, , keep.lib.sizes = FALSE]
+  
+ 
+  # Fit with block
+  v <- voom(dge_all, normalize.method="cyclicloess", design, plot=TRUE) #"cyclicloess
+  corfit <- duplicateCorrelation(v, design, block = dge_all$samples$PATID)
+  v <- voom(dge_all, design, normalize.method="cyclicloess", plot=TRUE, block = dge_all$samples$PATID, correlation=corfit$consensus)
+  corfit <- duplicateCorrelation(v, design, block = dge_all$samples$PATID)
+  
+  fit <- lmFit(v, block = dge_all$samples$PATID, correlation = corfit$consensus)
+  
+  contr.matrix <- make_design(design, contr.matrix)
+  
+  fit_contrast <- contrasts.fit(fit, contrasts = contr.matrix)
+  
+  
+  efit <- eBayes(fit_contrast, robust = FALSE)  
+  
+  return(efit)
+
+}
+
+
+# Function to create  volcano plot for an eBayes fit object
+create_enhanced_volcano <- function(fit, specific_genes, coef = 1, title = "Volcano Plot",
+                                     pval_threshold = 0.05, fc_threshold = 1,
+                                     xlim = NULL, ylim = NULL, margin_factor = 0.1,
+                                     label_top = 10, bulk = FALSE, 
+                                    aL = c(0, 0, 1, 1), 
+                                    lL = c('', '', 'Not significant', 'Significant')) {
+  
+  # Extract results
+  results <- topTable(fit, coef = coef, number = Inf)
+  results_label <- topTable(fit, coef = coef, number = Inf, lfc = 0.3, p.value = pval_threshold)
+  
+  
+  if (bulk == FALSE) {
+      results <- results[rownames(results) %in% specific_genes, ]    
+      results_label <- results_label[rownames(results_label) %in% specific_genes, ]    
+    } else {
+      results <- results[!(rownames(results) %in% specific_genes), ] 
+      results_label <- results_label[!(rownames(results_label) %in% specific_genes), ] 
+    }
+
+    # Auto-calculate xlim if not provided
+    if (is.null(xlim)) {
+      logFC_range <- range(results$logFC, na.rm = TRUE)
+      margin <- diff(logFC_range) * margin_factor
+      xlim <- c(logFC_range[1] - margin, logFC_range[2] + margin)
+    }
+    
+    # Auto-calculate ylim if not provided
+    if (is.null(ylim)) {
+      # Convert adj.P.Val to -log10 scale
+      neg_log_pval <- -log10(results$adj.P.Val)
+      pval_range <- range(neg_log_pval[is.finite(neg_log_pval)], na.rm = TRUE)
+      margin <- diff(pval_range) * margin_factor
+      ylim <- c(max(0, pval_range[1] - margin), pval_range[2] + margin)
+    }
+  
+  # Create enhanced volcano plot
+  p <- EnhancedVolcano(results,
+                       lab = rownames(results),
+                       x = 'logFC',
+                       y = 'adj.P.Val',  # or 'P.Value' for unadjusted p-values
+                       title = title,
+                       labFace = "italic",
+                       subtitle = NULL,
+                       pCutoff = pval_threshold,
+                       FCcutoff = fc_threshold,
+                       pointSize = 3,
+                       labSize = 5, 
+                       max.overlaps = 20,
+                       col = c('darkgrey', 'darkgrey', 'darkgrey', 'red'),
+                       selectLab = rownames(results_label)[1:label_top],  # Label top genes
+                       drawConnectors = TRUE,
+                       widthConnectors = 0.5,
+                       colConnectors = 'grey30',
+                       legendPosition = 'top',
+                       legendLabSize = 10,
+                       legendIconSize = 3.0,
+                       gridlines.major = FALSE,
+                       gridlines.minor = FALSE,
+                       border = 'full',
+                       borderWidth = 0.5,
+                       caption = NULL,
+                       xlim = xlim,
+                       ylim = ylim,
+                       legendLabels = lL,
+                       borderColour = 'black') + 
+  guides(color = guide_legend(override.aes = list(alpha = aL)))
+  
+  return(p)
+}
+```
+
+# Differential expression analysis with limma-voom pipeline
+
+## CD3
+
+```{r}
+efit <- setup_run_data(spe, "CD3", "1vs1")
+```
+
+### Tr_vs_Tc
+
+#### Volcano plot
+
+##### CD3 specific
+
+```{r}
+plot_volcano(efit, cd3_merged_df$gene, coef="Tr_vs_Tc", plot_unique = FALSE, fdr = 0.05, title = "CD3 - Tr_vs_Tc")
+```
+
+### M2_vs_Tr
+
+#### Volcano plot
+
+```{r}
+plot_volcano(efit, cd3_merged_df$gene, coef="M2_vs_Tr", plot_unique = FALSE, fdr = 0.05, title = "CD3 - M2_vs_Tr")
+```
+
+### M2_vs_Tc
+
+#### Volcano plot
+
+```{r}
+plot_volcano(efit, cd3_merged_df$gene, coef="M2_vs_Tc", plot_unique = FALSE, fdr = 0.05, title = "CD3 - M2_vs_Tc")
+```
+
+```{r}
+efit_CD3 <- efit
+```
+
+## CD8
+
+```{r}
+
+efit <- setup_run_data(spe, "CD8", "1vs1")
+
+```
+
+### Tr_vs_Tc
+
+#### Volcano plot
+
+```{r}
+plot_volcano(efit, cd8_merged_df$gene, coef="Tr_vs_Tc", plot_unique = FALSE, fdr = 0.05, title = "CD8 - Tr_vs_Tc")
+```
+
+### M2_vs_Tr
+
+#### Volcano plot
+
+```{r}
+plot_volcano(efit, cd8_merged_df$gene, coef="M2_vs_Tr", plot_unique = FALSE, fdr = 0.05, title = "CD8 - M2_vs_Tr")
+```
+
+### M2_vs_Tc
+
+#### Volcano plot
+
+```{r}
+plot_volcano(efit, cd8_merged_df$gene, coef="M2_vs_Tc", plot_unique = FALSE, fdr = 0.05, title = "CD8 - M2_vs_Tc")
+```
+
+```{r}
+efit_CD8 <- efit
+```
+
+## CD20
+
+```{r}
+
+efit <- setup_run_data(spe, "CD20", "1vs1")
+
+```
+
+### Tr_vs_Tc
+
+#### Volcano plot
+
+```{r}
+plot_volcano(efit, cd20_merged_df$gene, coef="Tr_vs_Tc", plot_unique = FALSE, fdr = 0.05, title = "CD20 - Tr_vs_Tc")
+```
+
+### M2_vs_Tr
+
+```{r}
+plot_volcano(efit, cd20_merged_df$gene, coef="M2_vs_Tr", plot_unique = FALSE, fdr = 0.05, title = "CD20 - M2_vs_Tr")
+```
+
+### M2_vs_Tc
+
+#### Volcano plot
+
+```{r}
+plot_volcano(efit, cd20_merged_df$gene, coef="M2_vs_Tc", plot_unique = FALSE, fdr = 0.05, title = "CD20 - M2_vs_Tc")
+```
+
+```{r}
+efit_CD20 <- efit
+```
+
+# CD3 - One against the rest
+
+```{r}
+
+
+efit <- setup_run_data(spe, "CD3", "1vsother")
+
+```
+
+## M2_vs_Others
+
+### Volcano plot
+
+```{r}
+plot_volcano(efit, cd3_merged_df$gene, coef="M2_vs_Others", plot_unique = FALSE, fdr = 0.05, title = "CD3 - M2_vs_Others")
+```
+
+## Tc_vs_Others
+
+### Volcano plot
+
+```{r}
+plot_volcano(efit, cd3_merged_df$gene, coef="Tc_vs_Others", plot_unique = FALSE, fdr = 0.05, title = "CD3 - Tc_vs_Others")
+```
+
+## Tr_vs_Others
+
+### Volcano plot
+
+```{r}
+plot_volcano(efit, cd3_merged_df$gene, coef="Tr_vs_Others", plot_unique = FALSE, fdr = 0.05, title = "CD3 - Tr_vs_Others")
+```
+
+```{r}
+efit_CD3_one_vs_all <-  efit
+```
+
+# CD8 - One against the rest
+
+```{r}
+
+
+efit <- setup_run_data(spe, "CD8", "1vsother")
+```
+
+## M2_vs_Others
+
+### Volcano plot
+
+```{r}
+plot_volcano(efit, cd8_merged_df$gene, coef="M2_vs_Others", plot_unique = FALSE, fdr = 0.05, title = "CD8 - M2_vs_Others")
+```
+
+## Tc_vs_Others
+
+### Volcano plot
+
+```{r}
+plot_volcano(efit, cd8_merged_df$gene, coef="Tc_vs_Others", plot_unique = FALSE, fdr = 0.05, title = "CD8 - Tc_vs_Others")
+```
+
+## Tr_vs_Others
+
+### Volcano plot
+
+```{r}
+plot_volcano(efit, cd8_merged_df$gene, coef="Tr_vs_Others", plot_unique = FALSE, fdr = 0.05, title = "CD8 - Tr_vs_Others")
+```
+
+```{r}
+efit_CD8_one_vs_all <-  efit
+```
+
+# CD20 - One against the rest
+
+```{r}
+
+
+efit <- setup_run_data(spe, "CD20", "1vsother")
+```
+
+## M2_vs_Others
+
+### Volcano plot
+
+```{r}
+plot_volcano(efit, cd20_merged_df$gene, coef="M2_vs_Others", plot_unique = FALSE, fdr = 0.05, title = "CD20 - M2_vs_Others")
+```
+
+## Tc_vs_Others
+
+### Volcano plot
+
+```{r}
+plot_volcano(efit, cd20_merged_df$gene, coef="Tc_vs_Others", plot_unique = FALSE, fdr = 0.05, title = "CD20 - Tc_vs_Others")
+```
+
+## Tr_vs_Others
+
+### Volcano plot
+
+```{r}
+plot_volcano(efit, cd20_merged_df$gene, coef="Tr_vs_Others", plot_unique = FALSE, fdr = 0.05, title = "CD20 - Tr_vs_Others")
+```
+
+```{r}
+efit_CD20_one_vs_all <-  efit
+```
+
+# Save fits
+
+```{r include=FALSE, eval=FALSE}
+save(efit_CD20, efit_CD3, efit_CD8, 
+     efit_CD3_one_vs_all, efit_CD8_one_vs_all, efit_CD20_one_vs_all, file = "../../../result/GeoMx_Hyperion/Core_level/Differential_expression_02/TIME_unfiltered_06112025/limma_voom_fits.RData")
+```
+
+# Pathways
+
+```{r}
+CD20.m2 <- topTable(efit_CD20_one_vs_all, number = Inf, coef = "M2_vs_Others", p.value = 0.05, lfc = 0.) 
+CD20.m2 <- CD20.m2[rownames(CD20.m2) %in% cd20_merged_df$gene, ] 
+CD20.m2 <- CD20.m2 %>% dplyr::filter(logFC > 0)
+
+
+CD3.m2 <- topTable(efit_CD3_one_vs_all, number = Inf, coef = "M2_vs_Others", p.value = 0.05, lfc = 0.)
+CD3.m2 <- CD3.m2[rownames(CD3.m2) %in% cd3_merged_df$gene, ] 
+CD3.m2 <- CD3.m2 %>% dplyr::filter(logFC > 0)
+
+
+CD8.m2 <- topTable(efit_CD8_one_vs_all, number = Inf, coef = "M2_vs_Others", p.value = 0.05, lfc = 0.)
+CD8.m2 <- CD8.m2[rownames(CD8.m2) %in% cd8_merged_df$gene, ] 
+CD8.m2 <- CD8.m2 %>% dplyr::filter(logFC > 0)
+
+```
+
+```{r}
+compare_result <- compareCluster(
+  geneCluster = list(CD20 = rownames(CD20.m2), CD3 = rownames(CD3.m2), CD8 = rownames(CD8.m2)),
+  fun = "enrichGO",
+  OrgDb = "org.Hs.eg.db",
+  keyType = "SYMBOL",
+  ont = "BP",
+  pAdjustMethod = "BH", universe = rownames(spe)
+)
+
+p1 <- dotplot(compare_result, showCategory = 5)
+p2 <- enrichplot::cnetplot(compare_result, showCategory = 5,
+) + scale_fill_manual(values = c(
+  "CD20" = "red",
+  "CD3" = "cyan",
+  "CD8" = "yellow"
+))
+
+p1 
+
+
+svglite("../../../result/Figure_2_DE/31082026/dotplot_M2vsOthers_compareCluster_fig_2E.svg", width = 8*0.75, height = 8*0.75)
+
+p1
+
+dev.off()
+
+
+svglite("../../../result/Figure_2_DE/31082026/cnet_M2vsOthers_compareCluster_fig_2F.svg", width = 9*0.75, height =7*0.75)
+
+p2
+
+dev.off()
+```
+
+# Volcano plots Fig 2D
+
+```{r}
+#load("../../../result/GeoMx_Hyperion/Core_level/Differential_expression_02/TIME_unfiltered_06112025/limma_voom_fits.RData")
+
+# Create plots for each fit object
+
+p1 <- create_enhanced_volcano(efit_CD3_one_vs_all, specific_genes = cd3_merged_df$gene, coef =  "M2_vs_Others", 
+                               title = "CD3",
+                               pval_threshold = 0.05, 
+                               fc_threshold = 0.3, ylim = c(0,5), 
+                               label_top = 30, aL = c(0,1,1), lL = c('',  'Not significant', '', 'Significant'))
+
+p2 <- create_enhanced_volcano(efit_CD8_one_vs_all, specific_genes = cd8_merged_df$gene, coef =  "M2_vs_Others", 
+                               title = "CD8",
+                               pval_threshold = 0.05, 
+                               fc_threshold = 0.3, ylim = c(0,5), xlim = c(-.3, .6),
+                               label_top = 10)
+
+p3 <- create_enhanced_volcano(efit_CD20_one_vs_all, specific_genes = cd20_merged_df$gene, coef =  "M2_vs_Others", 
+                               title = "CD20",
+                               pval_threshold = 0.05, 
+                               fc_threshold = 0.3, ylim = c(0,5), xlim = c(-1.2, .75),
+                               label_top = 30)
+
+p4 <- create_enhanced_volcano(efit_CD20_one_vs_all, 
+                              specific_genes =c(cd20_merged_df$gene, cd3_merged_df$gene, cd8_merged_df$gene), 
+                              coef =  "M2_vs_Others", 
+                               title = "CTA-Global", ylim = c(0,6),
+                               pval_threshold = 0.05, 
+                               fc_threshold = 0.3,
+                               label_top = 50, bulk = TRUE)
+
+
+# Save the figure
+pdf("../../../result/Figure_2_DE/Figure_2D.pdf", height = 13.5, width = 6)
+grid.arrange(p1 + ggtitle(NULL), p2+ ggtitle(NULL), p3+ ggtitle(NULL), ncol = 1, nrow = 3, padding = unit(0, "line"))
+dev.off()
+
+pdf("../../../result/Figure_2_DE/Figure_2D_without_legend.pdf", height = 13.5, width = 6)
+grid.arrange(p3 + ggtitle(NULL)+ theme(legend.position = "none"), p1+ ggtitle(NULL) + theme(legend.position = "none"), p2+ ggtitle(NULL) + theme(legend.position = "none"), ncol = 1, nrow = 3, padding = unit(0, "line"))
+dev.off()
+
+
+```
+
+# Save results to table
+
+```{r include=FALSE, eval=FALSE}
+#load("../../../result/GeoMx_Hyperion/Core_level/Differential_expression_02/TIME_unfiltered_06112025/limma_voom_fits.RData")
+
+  
+excel_file <- "../../../../result/Supplementary/supplementary_tables_TIME_DEA_1_vs_1.xlsx"
+  
+
+# load workbook
+wb <- loadWorkbook(excel_file)
+existing_sheets <- names(wb)
+  
+  
+models <- list(
+  CD3 = efit_CD3,
+  CD8 = efit_CD8,  
+  CD20 = efit_CD20
+)
+
+filter.list <- list(
+  CD3 = cd3_merged_df$gene,
+  CD8 = cd8_merged_df$gene,
+  CD20 = cd20_merged_df$gene
+)
+
+coefs <- c("Tr_vs_Tc", "M2_vs_Tr", "M2_vs_Tc")
+
+for (i in seq_along(models)) {
+
+  for (coef in coefs) {
+    #save loadings
+    de_results_BvT <- topTable(models[[i]], coef=coef, number=Inf, sort.by="P")
+    
+    segname <- names(models)[i]
+
+    de_results_BvT <- de_results_BvT[rownames(de_results_BvT) %in% filter.list[[segname]], ]  
+    
+    #just grab the p val columns
+    df <- de_results_BvT %>% dplyr::select(logFC, AveExpr, P.Value, adj.P.Val) %>% round(5)
+    
+    segment <- names(models)[i]
+    
+    segmentName <- segment
+    
+    sheet_name <- paste0(segmentName, "-TIME-", coef) 
+    sheet_name <- paste0("DEA - ", sheet_name)
+    
+    if(sheet_name %in% existing_sheets) {
+      cat("Removing existing sheet:", sheet_name, "\n")
+      removeWorksheet(wb, sheet_name)
+    }
+    
+    # Add new sheet
+    cat("Adding sheet:", sheet_name, "\n")
+    addWorksheet(wb, sheet_name)
+    
+    # Prepare and write data
+    df_export <- data.frame(
+      Feature = rownames(df),
+      df,
+      stringsAsFactors = FALSE
+    )
+    
+    # Write data
+    writeData(wb, sheet_name, df_export, startRow = 3, startCol = 1)
+    
+    # Add title
+    writeData(wb, sheet_name, 
+              "Table X", 
+              startRow = 1, startCol = 1)
+    
+    writeData(wb, sheet_name, 
+              "Description", 
+              startRow = 2, startCol = 1)
+      
+    writeData(wb, sheet_name, 
+              paste0("Differential Expression Analysis - TIME - Segment: ", segment, " Contrast: ", coef), 
+              startRow = 2, startCol = 2)
+    
+    # Format headers
+    addStyle(wb, sheet_name,
+             style = createStyle(textDecoration = "bold", 
+                               fgFill = "#D3D3D3",
+                               border = "TopBottomLeftRight"),
+             rows = 3, cols = 1:ncol(df_export))
+    
+    
+    # Auto-adjust column widths
+    setColWidths(wb, sheet_name, 
+                 cols = c(1, 1:ncol(df_export)), 
+                 widths = "auto")
+    
+    # Format
+    addStyle(wb, sheet_name,
+             style = createStyle(textDecoration = "bold", 
+                               fgFill = "#D3D3D3"),
+             rows = 1, cols = 1:ncol(df_export))
+    
+    setColWidths(wb, sheet_name, cols = 1:ncol(df_export), widths = "auto")
+
+  } 
+}
+
+# Save workbook
+saveWorkbook(wb, excel_file, overwrite = TRUE)
+```
+
+```{r include=FALSE, eval=FALSE}
+
+  
+excel_file <- "../../../../result/Supplementary/supplementary_tables_TIME_DEA_1_vs_all.xlsx"
+
+  
+# load workbook
+wb <- loadWorkbook(excel_file)
+existing_sheets <- names(wb)
+  
+  
+models <- list(
+  CD3 = efit_CD3_one_vs_all,
+  CD8 = efit_CD8_one_vs_all,  
+  CD20 = efit_CD20_one_vs_all
+)
+
+filter.list <- list(
+  CD3 = cd3_merged_df$gene,
+  CD8 = cd8_merged_df$gene,
+  CD20 = cd20_merged_df$gene
+)
+
+coefs <- c("M2_vs_Others", "Tr_vs_Others", "Tc_vs_Others")
+
+for (i in seq_along(models)) {
+
+  for (coef in coefs) {
+    #save loadings
+    de_results_BvT <- topTable(models[[i]], coef=coef, number=Inf, sort.by="P")
+    
+    segname <- names(models)[i]
+
+    de_results_BvT <- de_results_BvT[rownames(de_results_BvT) %in% filter.list[[segname]], ]  
+    
+    
+    #just grab the p val columns
+    df <- de_results_BvT %>% dplyr::select(logFC, AveExpr, P.Value, adj.P.Val) %>% round(5)
+    
+    segment <- names(models)[i]
+    
+    segmentName <- segment
+    
+    sheet_name <- paste0(segmentName, "-TIME-", coef) 
+    sheet_name <- paste0("DEA - ", sheet_name)
+    
+    if(sheet_name %in% existing_sheets) {
+      cat("Removing existing sheet:", sheet_name, "\n")
+      removeWorksheet(wb, sheet_name)
+    }
+    
+    # Add new sheet
+    cat("Adding sheet:", sheet_name, "\n")
+    addWorksheet(wb, sheet_name)
+    
+    # Prepare and write data
+    df_export <- data.frame(
+      Feature = rownames(df),
+      df,
+      stringsAsFactors = FALSE
+    )
+    
+    # Write data
+    writeData(wb, sheet_name, df_export, startRow = 3, startCol = 1)
+    
+    # Add title
+    writeData(wb, sheet_name, 
+              "Table X", 
+              startRow = 1, startCol = 1)
+    
+    writeData(wb, sheet_name, 
+              "Description", 
+              startRow = 2, startCol = 1)
+      
+    writeData(wb, sheet_name, 
+              paste0("Differential Expression Analysis - TIME - Segment: ", segment, " Contrast: ", coef), 
+              startRow = 2, startCol = 2)
+    
+    # Format headers
+    addStyle(wb, sheet_name,
+             style = createStyle(textDecoration = "bold", 
+                               fgFill = "#D3D3D3",
+                               border = "TopBottomLeftRight"),
+             rows = 3, cols = 1:ncol(df_export))
+    
+    
+    # Auto-adjust column widths
+    setColWidths(wb, sheet_name, 
+                 cols = c(1, 1:ncol(df_export)), 
+                 widths = "auto")
+    
+    # Format
+    addStyle(wb, sheet_name,
+             style = createStyle(textDecoration = "bold", 
+                               fgFill = "#D3D3D3"),
+             rows = 1, cols = 1:ncol(df_export))
+    
+    setColWidths(wb, sheet_name, cols = 1:ncol(df_export), widths = "auto")
+
+  } 
+}
+
+# Save workbook
+saveWorkbook(wb, excel_file, overwrite = TRUE)
+```
+
+Session info
+
+```{r}
+sessionInfo()
+```

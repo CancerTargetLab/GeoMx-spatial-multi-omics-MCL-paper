@@ -1,0 +1,249 @@
+---
+title: "Differential Expression Analysis - COREs and TIMEs"
+author: "Daniel Nilsson"
+format:
+  html:
+    toc: true
+    embed-resources: true
+    toc-depth: 7
+    toc_float: true
+    toc-location: left
+    code-fold: true
+    warning: false
+    message: false
+    fig-width: 10
+    fig-height: 10 
+    
+    
+editor: visual
+---
+
+# Load libraries
+
+```{r message=FALSE, warning=FALSE}
+library(tidyverse) #data manipulation
+library(SpatialExperiment) #Object used for dtoring data
+library(standR) #workfloew package
+library(limma) #DE analysis
+library(EnhancedVolcano)
+library(ggrepel)
+library(cowplot)
+library(stats)
+
+
+
+library(extrafont)
+
+loadfonts(device = "pdf", quiet = TRUE)
+theme_set(theme_bw(base_size = 16, base_family = "Arial"))
+
+```
+
+# Load data
+
+```{r}
+#load("../../result/Preprocess_01/final_data_03.RData")
+load("../../../../result/Preprocess_01/unfiltered_final_data_03.RData")
+load("../../../../data/genelists.RData")
+load("../../../../result/GeoMx_Hyperion/Core_level/Differential_expression_02/TIME_unfiltered_06112025/limma_voom_fits.RData")
+
+```
+
+# Show unique genes across segments
+
+## Helper functions
+
+```{r}
+
+ev_highlight_unique_large <- function(df, uniques, title = "", lfc_thr = 0.3, padj_thr = 0.05, xlim = c(-1.5,1.5), ylim = c(0,4), aL = c(0, 0, 1, 1), lL = c('', '', 'Not significant', 'Significant')){
+  # Ensure we have valid data
+  if(nrow(df) == 0) {
+    stop("No data provided")
+  }
+  
+  # Handle case where uniques is empty or NULL
+  if(length(uniques) == 0) {
+    uniques <- character(0)
+  }
+  
+  # Create color vector - only for genes that exist in df
+  existing_uniques <- intersect(rownames(df), uniques)
+  colCustom <- rep("grey70", nrow(df))
+  names(colCustom) <- rownames(df)
+  
+  # Define conditions
+  is_sig <- df$adj.P.Val < padj_thr
+  is_high_fc <- abs(df$logFC) > lfc_thr
+
+  
+  p <- EnhancedVolcano(
+    df,
+    lab = rownames(df),
+    x = "logFC", y = "adj.P.Val",
+    labFace = "italic",
+    pCutoff = padj_thr, 
+    FCcutoff = lfc_thr,
+    #selectLab = if(has_significant_genes) genes_to_label else character(0),  # No labels if no significant genes
+    col = c('darkgrey', 'darkgrey', 'darkgrey', 'red'),
+    colAlpha = 0.8,
+    title = title,
+    subtitle = NULL,
+    xlab = bquote(~Log[2]~"fold change"),
+    ylab = bquote(-Log[10]~"adjusted P"),
+    xlim = xlim,
+    ylim = ylim,
+    pointSize = 3.5,           
+    labSize = 5,  # No labels if no significant genes
+    axisLabSize = 22,          
+    titleLabSize = 16,         
+    subtitleLabSize = 12,      # Subtitle for "no significant genes"
+    captionLabSize = 12,       
+    drawConnectors = TRUE,  
+    gridlines.major = FALSE,
+    gridlines.minor = FALSE,    
+    widthConnectors = 1.0,     
+    max.overlaps = Inf,
+    caption = NULL,
+    legendLabels = lL,
+    legendPosition = 'top' 
+  ) + 
+  guides(color = guide_legend(override.aes = list(alpha = aL)))
+  
+  return(p)
+}
+
+
+```
+
+## Tumor-rich vs Tc-rich
+
+### Volcano plots
+
+```{r}
+
+lfc_thr  <- 0.3           # |log2FC| threshold
+
+
+## Tr_vs_Tc
+tt1 <- topTable(efit_CD3, coef="Tr_vs_Tc", number=Inf, sort.by="P") 
+tt2 <- topTable(efit_CD8, coef="Tr_vs_Tc", number=Inf, sort.by="P") 
+tt3 <- topTable(efit_CD20, coef="Tr_vs_Tc", number=Inf, sort.by="P") 
+
+tt1 <- tt1[rownames(tt1) %in% cd3_merged_df$gene, ]
+tt2 <- tt2[rownames(tt2) %in% cd8_merged_df$gene, ]
+tt3 <- tt3[rownames(tt3) %in% cd20_merged_df$gene, ]
+
+
+Tr_vs_Tc_tt_list <- list(CD3 = tt1, CD8 = tt2, CD20 = tt3)
+
+
+
+## M2_vs_Tr
+tt1 <- topTable(efit_CD3, coef="M2_vs_Tr", number=Inf, sort.by="P") 
+tt2 <- topTable(efit_CD8, coef="M2_vs_Tr", number=Inf, sort.by="P") 
+tt3 <- topTable(efit_CD20, coef="M2_vs_Tr", number=Inf, sort.by="P") 
+
+tt1 <- tt1[rownames(tt1) %in% cd3_merged_df$gene, ]
+tt2 <- tt2[rownames(tt2) %in% cd8_merged_df$gene, ]
+tt3 <- tt3[rownames(tt3) %in% cd20_merged_df$gene, ]
+
+
+
+
+M2_vs_Tr_tt_list <- list(CD3 = tt1, CD8 = tt2, CD20 = tt3)
+
+
+
+## M2_vs_Tc
+tt1 <- topTable(efit_CD3, coef="M2_vs_Tc", number=Inf, sort.by="P") 
+tt2 <- topTable(efit_CD8, coef="M2_vs_Tc", number=Inf, sort.by="P") 
+tt3 <- topTable(efit_CD20, coef="M2_vs_Tc", number=Inf, sort.by="P") 
+
+tt1 <- tt1[rownames(tt1) %in% cd3_merged_df$gene, ]
+tt2 <- tt2[rownames(tt2) %in% cd8_merged_df$gene, ]
+tt3 <- tt3[rownames(tt3) %in% cd20_merged_df$gene, ]
+
+
+
+M2_vs_Tc_tt_list <- list(CD3 = tt1, CD8 = tt2, CD20 = tt3)
+
+
+tt_lists <- list(Tr_vs_Tc = Tr_vs_Tc_tt_list, 
+                 M2_vs_Tr = M2_vs_Tr_tt_list, 
+                 M2_vs_Tc = M2_vs_Tc_tt_list )
+
+```
+
+### Show all genes
+
+```{r}
+
+# Tr_vs_Tc 
+CD3_Tr_vs_Tc <- ev_highlight_unique_large(tt_lists$Tr_vs_Tc$CD3, 
+                          c(), "",   lfc_thr = lfc_thr,  
+                          xlim = c(-1,1), ylim = c(0,4), aL = c(0,1), lL = c('',  'Not significant', '', 'Significant'))  
+
+CD8_Tr_vs_Tc <- ev_highlight_unique_large(tt_lists$Tr_vs_Tc$CD8, 
+                          c(), "",   lfc_thr = lfc_thr,  
+                          xlim = c(-1,1), ylim = c(0,4), aL = c(1), lL = c('Not significant',  'Not significant', '', 'Significant'))  
+
+CD20_Tr_vs_Tc <- ev_highlight_unique_large(tt_lists$Tr_vs_Tc$CD20, 
+                          c(), "",   lfc_thr = lfc_thr,  
+                          xlim = c(-1,1), ylim = c(0,4), aL = c(0,1,0), lL = c('',  'Not significant', '', 'Significant'))  
+
+
+# M2_vs_Tr 
+CD3_M2_vs_Tr <- ev_highlight_unique_large(tt_lists$M2_vs_Tr$CD3, 
+                          c(), "",   lfc_thr = lfc_thr,  
+                          xlim = c(-1,1), ylim = c(0,6), aL = c(0,1,1), lL = c('',  'Not significant', '', 'Significant'))  
+
+CD8_M2_vs_Tr <- ev_highlight_unique_large(tt_lists$M2_vs_Tr$CD8, 
+                          c(), "",   lfc_thr = lfc_thr,  
+                          xlim = c(-1,1), ylim = c(0,6))  
+
+CD20_M2_vs_Tr <- ev_highlight_unique_large(tt_lists$M2_vs_Tr$CD20, 
+                          c(), "",   lfc_thr = lfc_thr,  
+                          xlim = c(-1,1), ylim = c(0,6))  
+
+
+
+
+# M2_vs_Tc
+CD3_M2_vs_Tc <- ev_highlight_unique_large(tt_lists$M2_vs_Tc$CD3, 
+                          c(), "",   lfc_thr = lfc_thr,  
+                          xlim = c(-1,1), ylim = c(0,6), aL = c(0,1,1), lL = c('',  'Not significant', '', 'Significant'))  
+
+CD8_M2_vs_Tc <- ev_highlight_unique_large(tt_lists$M2_vs_Tc$CD8, 
+                          c(), "",   lfc_thr = lfc_thr,  
+                          xlim = c(-1,1), ylim = c(0,6))  
+
+CD20_M2_vs_Tc <- ev_highlight_unique_large(tt_lists$M2_vs_Tc$CD20, 
+                          c(), "",   lfc_thr = lfc_thr,  
+                          xlim = c(-1,1), ylim = c(0,6))  
+
+
+
+plot_list <- list(CD3_Tr_vs_Tc, CD8_Tr_vs_Tc, CD20_Tr_vs_Tc, ctag_Tr_vs_Tc, 
+                  CD3_M2_vs_Tr, CD8_M2_vs_Tr, CD20_M2_vs_Tr, ctag_M2_vs_Tr, 
+                  CD3_M2_vs_Tc, CD8_M2_vs_Tc, CD20_M2_vs_Tc, ctag_M2_vs_Tc 
+                  )
+
+svglite("../../../../result/Figure_2_DIABLO/supps/DE_supp_S2.svg", height = 17, width = 20)
+plot_grid(
+    plotlist = plot_list,
+    ncol = 3,
+    nrow = 3,
+    labels = c("A", "B", "C", "D", "E", "F", "G", "H", "I"),
+    label_size = 25,
+    label_fontface = "bold",
+    align = "hv",
+    axis = "tblr"
+  )
+dev.off()
+```
+
+Session info
+
+```{r}
+sessionInfo()
+```

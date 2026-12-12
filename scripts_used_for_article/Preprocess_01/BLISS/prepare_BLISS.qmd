@@ -1,0 +1,557 @@
+---
+title: "Prepare BLISS"
+author: "Daniel Nilsson"
+format:
+  html:
+    toc: true
+    embed-resources: true
+    toc-depth: 7
+    toc_float: true
+    toc-location: left
+    code-fold: true
+    warning: false
+    message: false
+    fig-width: 13
+    fig-height: 13 
+    
+    
+editor: visual
+---
+
+```{r}
+library(readxl)
+library(tidyverse)
+library(SpatialExperiment)
+library(standR)
+library(affy)
+library(sva)
+library(variancePartition)
+clinical <- read_xlsx("../../data/BLISS/Clinicialfeatureslist102.xlsx")
+
+```
+
+## BLISS
+
+```{r}
+clinical <- read_xlsx("../../data/BLISS/Clinicialfeatureslist102.xlsx")
+
+#BLISS
+file_path2 = "../../data/BLISS/250113 SK BQC2 removing outliers that fail Grubbs test.xlsx"
+countFile2 <- read_excel(file_path2, sheet = 3) %>% as.data.frame()
+sampleAnnoFile2 <- read_excel(file_path2, sheet = 1) %>% as.data.frame() 
+sampleAnnoFile2 <- sampleAnnoFile2 %>% dplyr::select(-ShortSlideName) %>%
+                                       dplyr::select(-CoreID)
+
+featureAnnoFile1 <- read_excel(file_path2, sheet = 2) %>% as.data.frame()
+sampleAnnoFile2 <- add_column(sampleAnnoFile2, new_column = 'False', .after = 9)
+
+names(sampleAnnoFile2)[7] <- paste("CD20")
+names(sampleAnnoFile2)[8] <- paste("CD3")
+names(sampleAnnoFile2)[9] <- paste("CD8")
+names(sampleAnnoFile2)[10] <- paste("CD4")
+
+sampleAnnoFile2 <- sampleAnnoFile2[, c("SlideName", "ScanLabel", "ROILabel", "PATID", "SegmentLabel", "SegmentDisplayName", "CD8", "CD20", "CD3", "CD4", "QCFlags", "AOISurfaceArea", "AOINucleiCount", "ROICoordinateX", "ROICoordinateY" ,"RawReads", "AlignedReads", "DeduplicatedReads", "TrimmedReads", "StitchedReads", "SequencingSaturation", "SequencingSetID", "UMIQ30", "RTSQ30", "GeoMxNgsPipelineVersion", "LOT_Cancer_Transcriptome_Atlas", "ROIID", "SegmentID", "ScanWidth", "ScanHeight", "ScanOffsetX", "ScanOffsetY", "LOQ (Cancer Transcriptome Atlas)")]
+
+#Add tag to the Bliss cohort already in the beginning. Then you do not have to worry about it later. 
+sampleAnnoFile2[4] <- paste("BLISS", sampleAnnoFile2$PATID, sep = "_")#sampleAnnoFile2[4], sep = " ")
+
+colnames(countFile2) <- gsub("Helper", "CD3", colnames(countFile2))
+colnames(countFile2) <- gsub("Cytotoxic", "CD8", colnames(countFile2))
+colnames(countFile2) <- gsub("Tumor", "CD20", colnames(countFile2))
+
+
+sampleAnnoFile2$SegmentLabel <- gsub("Helper", "CD3", sampleAnnoFile2$SegmentLabel)
+sampleAnnoFile2$SegmentLabel <- gsub("Cytotoxic", "CD8", sampleAnnoFile2$SegmentLabel)
+sampleAnnoFile2$SegmentLabel <- gsub("Tumor", "CD20", sampleAnnoFile2$SegmentLabel)
+
+sampleAnnoFile2$SegmentDisplayName <- gsub("Helper", "CD3", sampleAnnoFile2$SegmentDisplayName)
+sampleAnnoFile2$SegmentDisplayName <- gsub("Cytotoxic", "CD8", sampleAnnoFile2$SegmentDisplayName)
+sampleAnnoFile2$SegmentDisplayName <- gsub("Tumor", "CD20", sampleAnnoFile2$SegmentDisplayName)
+
+featureAnnoFile2 <- read_excel(file_path2, sheet = 2) %>% as.data.frame()
+```
+
+```{r}
+bliss.spe <- readGeoMx(countFile2, sampleAnnoFile2, featureAnnoFile1,
+                 NegProbeName = "Negative Probe", 
+                 colnames.as.rownames = c("TargetName", "SegmentDisplayName", "TargetName"))
+```
+
+```{r}
+dim(bliss.spe)
+bliss.spe <- addPerROIQC(bliss.spe, rm_genes = FALSE)
+dim(bliss.spe)
+```
+
+```{r}
+metadata(bliss.spe) |> names()
+```
+
+```{r}
+#plotGeneQC(bliss.spe, ordannots = "SegmentLabel", col = SegmentLabel, point_size = 2)
+```
+
+```{r}
+plotROIQC(bliss.spe, y_threshold = 5000, col = SlideName)
+```
+
+```{r}
+low_lib.size.samples <- bliss.spe[,rownames(colData(bliss.spe))[!(colData(bliss.spe)$lib_size > 5000)]]
+colData(low_lib.size.samples) %>% as.data.frame() 
+```
+
+```{r}
+drawPCA(bliss.spe, assay = 2, col = SlideName)
+```
+
+```{r}
+colData(bliss.spe) %>% as.data.frame()
+```
+
+## Helpers
+
+```{r}
+check_cont_pca <-function(mat.CTA, batch, var_name = "batch", use_scale = TRUE) {
+  # 1. PCA
+  pca <- prcomp(t(mat.CTA), scale. = use_scale)
+  
+  # 2. Make a data frame with PCA results and batch
+  pca_df <- data.frame(pca$x, batch = batch)
+  
+  # 3. Variance explained by each PC
+  var_explained <- (pca$sdev^2) / sum(pca$sdev^2)
+  
+  # 4. Run ANOVA for the first few PCs to see how much variance batch explains
+  for (i in 1:5) {  # First 5 PCs
+    model <- aov(pca_df[, i] ~ pca_df$batch)
+    ss_batch <- summary(model)[[1]]["pca_df$batch", "Sum Sq"]
+    ss_total <- sum(summary(model)[[1]][, "Sum Sq"])
+    cat("PC", i, "(", round(var_explained[i] * 100, 2), "% variance): ",
+        round(ss_batch / ss_total * 100, 2), paste0("% explained by selected variable:", var_name ," \n"))
+  }
+}
+
+
+create_color_pal <- function(variable) {
+  #function to created a named list for coloring the annotation in the heatmap (pheatmap)
+  
+  no_of_colors <- length(unique(variable))
+  colorful_palette <- rainbow(no_of_colors)
+  vals <- colorful_palette
+  keys <- unique(variable)
+  names(vals) <- keys
+  
+  return(vals)
+}
+
+create_heatmap <- function(spe, assay.name, batch, var_of_interest, title = "", ntop = 100) {
+  
+  mat <- assay(spe, assay.name)
+  
+  # drop zero-variance genes
+  nz <- apply(mat, 1, sd, na.rm = TRUE) > 0
+  mat <- mat[nz, , drop = FALSE]
+  
+  # keep top variable genes 
+  vars <- apply(mat, 1, var, na.rm = TRUE)
+  keep <- order(vars, decreasing = TRUE)[seq_len(min(ntop, length(vars)))]
+  mat <- mat[keep, , drop = FALSE]
+  
+
+  # row z-score
+  mat_z <- t(scale(t(mat), center = TRUE, scale = TRUE))
+  
+  # clip to improve contrast
+  mat_z[mat_z > 3] <- 3
+  mat_z[mat_z < -3] <- -3
+  
+  # annotations
+  anno_col <- data.frame(
+    SlideName    = spe[[batch]],
+    SegmentLabel = spe[[var_of_interest]],
+    row.names    = colnames(mat_z)
+  )
+  anno_colors <- list(
+    SlideName    = create_color_pal(spe[[batch]]),
+    SegmentLabel = create_color_pal(spe[[var_of_interest]])
+  )    
+  
+  
+  #we transpose to get samples on columns
+  p <- pheatmap(mat_z, 
+           scale = 'none', 
+           cluster_rows = F, 
+           cluster_cols = T,  show_rownames = F, show_colnames = F,
+           fontsize_row = 5, fontsize_col = 8,
+           fontsize = 8,
+           clustering_distance_rows = 'euclidean',
+           clustering_method = 'ward.D2',
+           treeheight_row = 30,
+           annotation_col = anno_col,
+           annotation_colors = anno_colors,
+           border_color = 'NA',
+           main = title)
+  
+  print(p)
+
+}
+
+
+
+plot_variance_by_linear_model <- function(spe, assay_names = c("counts","logcounts"), batch_name = "SlideName", var_of_interest_name = "SegmentLabel", ylim = c(0,1)) {
+  #taken from https://evayiwenwang.github.io/Managing_batch_effects/eval.html
+  
+  batch <- spe[[batch_name]]
+  var_of_interest <- spe[[var_of_interest_name]]
+  
+
+  
+  data.form <- ~ batch + var_of_interest  
+  
+  data.info <- data.frame(
+                        batch          = factor(spe[[batch_name]]),
+                        var_of_interest = factor(spe[[var_of_interest_name]]),
+                        row.names      = colnames(spe),
+                        check.names    = FALSE
+                      )
+  
+  rownames(data.info) <- colnames(spe)
+  
+  
+  print(paste0("There are: ", length(assay_names), " assays specified"))
+  
+  assay_results <- lapply(assay_names, function(a) {
+    vp <- fitExtractVarPartModel(exprObj = assay(spe, a),
+                                 formula = data.form, data = data.info)
+    vm <- as.matrix(vp[, c("batch", "var_of_interest")])
+    data.frame(
+      variance = as.vector(vm),
+      Type     = rep(c(batch_name, var_of_interest_name), each = nrow(vm)),
+      method   = a,
+      stringsAsFactors = FALSE
+    )
+  }) |> do.call(rbind, args = _)
+  
+
+  # reorder levels  
+  assay_results$method <- factor(assay_results$method, 
+                                  levels = unique(assay_results$method))
+  
+  
+  assay_results$variance <- as.numeric(as.character(assay_results$variance))
+  
+  
+  #plot
+  
+  p <- ggplot(assay_results, aes(x = Type, y = variance, fill = Type)) + 
+  geom_boxplot() + facet_grid(cols = vars(method)) + theme_bw() + 
+  theme(axis.text.x = element_text(angle = 60, hjust = 1), 
+        strip.text = element_text(size = 12), panel.grid = element_blank(), 
+        axis.text = element_text(size = 12), axis.title = element_text(size = 15), 
+        legend.title = element_text(size = 15), legend.text = element_text(size = 12)) + 
+  labs(x = 'Type', y = 'Proportion Variance', name = 'Type') + ylim(ylim)
+  
+  print(p)
+}
+
+
+```
+
+## Initial exploration
+
+### PCA
+
+#### Slide name
+
+```{r}
+drawPCA(bliss.spe, assay = 2, col = SlideName)
+```
+
+#### Site
+
+```{r}
+bliss.spe$Site <- sapply(strsplit(bliss.spe$SlideName, "-"), `[`, 1)
+drawPCA(bliss.spe, assay = 2, col = Site)
+```
+
+#### Segmentlabel
+
+```{r}
+
+drawPCA(bliss.spe, assay = 2, col = SegmentLabel)
+
+```
+
+### Relative log expression distribution
+
+#### Raw data
+
+```{r}
+plotRLExpr(bliss.spe, ordannots = "SlideName", assay = 1, color = SlideName) 
+```
+
+#### log cpm
+
+```{r}
+plotRLExpr(bliss.spe, ordannots = "SlideName", assay = 2, color = SlideName) 
+```
+
+## Scaling
+
+## Normalization
+
+```{r}
+
+bliss.spe_tmm <- geomxNorm(bliss.spe, method = "TMM", log = TRUE) #"TMM", "RPKM", "TPM", "CPM", "upperquartile", "sizefactor"
+
+# Same for upperquartile being converted to CPM and logged
+bliss.spe_upperquartile <- geomxNorm(bliss.spe, method = "upperquartile", log = TRUE) #"TMM", "RPKM", "TPM", "CPM", "upperquartile", "sizefactor"
+
+mat.CTA <- log2(assay(bliss.spe, "counts")) #cyclic assumes log2
+bliss.spe_cyclic_loess <- limma::normalizeCyclicLoess(mat.CTA, method = "fast")
+
+```
+
+## RLE
+
+### TMM
+
+```{r, fig.fullwidth=TRUE}
+#TMM
+plotRLExpr(bliss.spe_tmm, ordannots = "SlideName",
+           assay = "logcounts", color = SlideName) + ggtitle("TMM")
+```
+
+### upperquartile
+
+```{r, fig.fullwidth=TRUE}
+#upperquartile
+plotRLExpr(bliss.spe_upperquartile, ordannots = "SlideName",
+           assay = "logcounts", color = SlideName) + ggtitle("upperquartile")
+```
+
+### cyclic loess
+
+```{r, fig.fullwidth=TRUE}
+#cyclic loess
+bliss.spe_cyclic_loess <- SpatialExperiment(assay=list(counts=bliss.spe_cyclic_loess)) 
+colData(bliss.spe_cyclic_loess) <- colData(bliss.spe)
+rowData(bliss.spe_cyclic_loess) <- rowData(bliss.spe)
+plotRLExpr(bliss.spe_cyclic_loess, ordannots = "SlideName", assay = 1, color = SlideName) + ggtitle("cyclic loess")
+```
+
+## PCA
+
+```{r}
+set.seed(100)
+
+bliss.spe <- scater::runPCA(bliss.spe, assay.type = "logcounts")
+pca_results <- reducedDim(bliss.spe, "PCA")
+
+bliss.spe_tmm <- scater::runPCA(bliss.spe_tmm, assay.type = "logcounts")
+pca_results_tmm <- reducedDim(bliss.spe_tmm, "PCA")
+
+bliss.spe_upperquartile <- scater::runPCA(bliss.spe_upperquartile, assay.type = "logcounts")
+pca_results_upperquartile <- reducedDim(bliss.spe_upperquartile, "PCA")
+
+bliss.spe_cyclic_loess <- scater::runPCA(bliss.spe_cyclic_loess, assay.type = "counts")
+pca_results_cyclic_loess <- reducedDim(bliss.spe_cyclic_loess, "PCA")
+
+```
+
+### Slide name
+
+```{r}
+plotPairPCA(bliss.spe_tmm, assay = "logcounts", col = SlideName, 
+            precomputed = pca_results_tmm, n_dimension = 4, title = "TMM") 
+
+plotPairPCA(bliss.spe_upperquartile, assay = "logcounts", col = SlideName, 
+            precomputed = pca_results_upperquartile, n_dimension = 4, title = "upperquartile") 
+
+
+plotPairPCA(bliss.spe_cyclic_loess, assay = "counts", col = SlideName, 
+            precomputed = pca_results_cyclic_loess, n_dimension = 4, title = "cyclic loess") 
+
+
+```
+
+### Segment
+
+```{r}
+plotPairPCA(bliss.spe_tmm, assay = "logcounts", col = SegmentLabel, 
+            precomputed = pca_results_tmm, n_dimension = 4, title = "TMM") 
+
+plotPairPCA(bliss.spe_upperquartile, assay = "logcounts", col = SegmentLabel, 
+            precomputed = pca_results_upperquartile, n_dimension = 4, title = "upperquartile") 
+
+
+plotPairPCA(bliss.spe_cyclic_loess, assay = "counts", col = SegmentLabel, 
+            precomputed = pca_results_cyclic_loess, n_dimension = 4, title = "cyclic loess") 
+
+
+
+```
+
+### check PCA variance
+
+#### TMM
+
+```{r}
+mat.CTA <- assay(bliss.spe_tmm, "logcounts")
+check_cont_pca(mat.CTA, bliss.spe_tmm$SlideName, "SlideName")
+check_cont_pca(mat.CTA, bliss.spe_tmm$SegmentLabel, "SegmentLabel")
+```
+
+#### upperquartile
+
+```{r}
+mat.CTA <- assay(bliss.spe_upperquartile, "logcounts")
+check_cont_pca(mat.CTA, bliss.spe_upperquartile$SlideName, "SlideName")
+check_cont_pca(mat.CTA, bliss.spe_upperquartile$SegmentLabel, "SegmentLabel")
+```
+
+#### cyclic loess
+
+```{r}
+mat.CTA <- assay(bliss.spe_cyclic_loess, "counts")
+check_cont_pca(mat.CTA, bliss.spe_cyclic_loess$SlideName, "SlideName")
+check_cont_pca(mat.CTA, bliss.spe_cyclic_loess$SegmentLabel, "SegmentLabel")
+```
+
+## Variance by linear model
+
+```{r}
+copy_bliss.spe <- bliss.spe
+assay(copy_bliss.spe, "TMM") <- assay(bliss.spe_tmm, "logcounts")
+assay(copy_bliss.spe, "upperquartile") <- assay(bliss.spe_upperquartile, "logcounts")
+assay(copy_bliss.spe, "cyclic_loess") <- assay(bliss.spe_cyclic_loess, "counts")
+```
+
+```{r}
+
+plot_variance_by_linear_model(copy_bliss.spe, assay_names = c("counts", "logcounts", "TMM", "upperquartile", "cyclic_loess"))
+```
+
+## Density plots
+
+```{r}
+#TMM
+mat.CTA <- assay(bliss.spe_tmm, "logcounts")
+limma::plotDensities(mat.CTA, group = bliss.spe_tmm$SlideName,  legend = "topright",
+                     main = "TMM")
+```
+
+```{r}
+#upperquartile
+mat.CTA <- assay(bliss.spe_upperquartile, "logcounts")
+limma::plotDensities(mat.CTA, group = bliss.spe_upperquartile$SlideName,  legend = "topright",
+                     main = "bliss.spe_upperquartile")
+```
+
+```{r}
+#cyclic loess
+mat.CTA <- assay(bliss.spe_cyclic_loess, "counts")
+
+limma::plotDensities(mat.CTA, group = bliss.spe_upperquartile$SlideName,  legend = "topright",
+                     main = "cyclic loess")
+```
+
+## Summary statistics
+
+```{r}
+
+
+assay(bliss.spe_cyclic_loess, "logcounts") <- assay(bliss.spe_cyclic_loess, "counts")
+
+bliss.spe_list <- list(bliss.spe, bliss.spe_tmm, bliss.spe_upperquartile, bliss.spe_cyclic_loess)
+
+plotClusterEvalStats(spe_list = bliss.spe_list,
+                     bio_feature_name = "SegmentLabel",
+                     batch_feature_name = "SlideName",
+                     data_names = c("Raw","TMM","UP", "CL"))
+```
+
+```{r}
+assay(bliss.spe, "cyclic_loess") <- assay(bliss.spe_cyclic_loess, "counts")
+
+assay(bliss.spe, "TMM") <- assay(bliss.spe_tmm, "logcounts")
+assay(bliss.spe, "upperquartile") <- assay(bliss.spe_upperquartile, "logcounts")
+```
+
+## Batch correction
+
+### ComBat
+
+#### Correcting on cyclic loess normalized data
+
+```{r}
+
+pheno <- colData(bliss.spe)
+edata <- assay(bliss.spe, "cyclic_loess")
+batch <- pheno$SlideName
+
+
+combat_edata1 <- ComBat(dat=edata, batch=batch, mod=NULL, par.prior=TRUE, prior.plots=FALSE)
+```
+
+```{r}
+assay(bliss.spe, "CL_ComBat") <- combat_edata1
+
+bliss.spe_CL_combat <- bliss.spe
+assay(bliss.spe_CL_combat, "logcounts") <- assay(bliss.spe, "CL_ComBat")
+```
+
+#### PCA
+
+```{r}
+set.seed(100)
+
+bliss.spe_CL_combat <- scater::runPCA(bliss.spe_CL_combat, assay.type = "logcounts")
+pca_results_CL_combat <- reducedDim(bliss.spe_CL_combat, "PCA")
+
+```
+
+```{r}
+plotPairPCA(bliss.spe_CL_combat, assay = "logcounts", col = SlideName, 
+            precomputed = pca_results_CL_combat, n_dimension = 4, title = "CL + ComBat - SlideName") 
+plotPairPCA(bliss.spe_CL_combat, assay = "logcounts", col = SegmentLabel, 
+            precomputed = pca_results_CL_combat, n_dimension = 4, title = "CL + ComBat - Segment") 
+
+```
+
+```{r}
+mat.CTA <- assay(bliss.spe_CL_combat, "logcounts")
+check_cont_pca(mat.CTA, bliss.spe_CL_combat$SlideName, "SlideName")
+check_cont_pca(mat.CTA, bliss.spe_CL_combat$SegmentLabel, "SegmentLabel")
+```
+
+### Density plots
+
+```{r}
+mat.CTA <- assay(bliss.spe_CL_combat, "logcounts")
+plotDensity(mat.CTA, main="CL + ComBat", xlab="log expression")
+```
+
+#### RLE
+
+```{r, fig.fullwidth=TRUE}
+scater::plotRLE(bliss.spe_CL_combat,   assay.type = "logcounts", color_by = "SlideName")
+```
+
+### Evaluation
+
+#### Variance by linear model
+
+```{r}
+copy_bliss.spe <- bliss.spe
+assay(copy_bliss.spe, "CL_ComBat") <- assay(bliss.spe_CL_combat, "logcounts")
+
+```
+
+```{r}
+plot_variance_by_linear_model(copy_bliss.spe, assay_names = c("counts", "logcounts", "TMM", "upperquartile", "cyclic_loess", "CL_ComBat"), ylim=c(0,0.25))
+```
+
+```{r}
+save(bliss.spe, file = "bliss_Data.RData")
+```

@@ -1,0 +1,1196 @@
+---
+title: "Normalization & batch correction - GeoMx data"
+author: "Daniel Nilsson"
+format:
+  html:
+    toc: true
+    embed-resources: true
+    toc-depth: 7
+    toc_float: true
+    toc-location: left
+    code-fold: true
+    warning: false
+    message: false
+    fig-width: 10
+    fig-height: 10 
+    
+    
+editor: visual
+---
+
+Buckle up because this is both many comparisons and messy :)
+
+# Normalize data
+
+## Load libraries
+
+```{r message=FALSE, warning=FALSE}
+library(tidyverse)
+library(readxl)
+library(affy)
+library(RUVSeq)
+
+library(SpatialExperiment)
+library(standR)
+library(edgeR)
+library(limma)
+library(pheatmap)
+library(variancePartition)
+```
+
+## Load data
+
+```{r}
+load("../../result/Preprocess_01/spe_unfiltered_01.RData")
+```
+
+## Helpers
+
+```{r}
+check_cont_pca <-function(mat.CTA, batch, var_name = "batch", use_scale = TRUE) {
+  # 1. PCA
+  pca <- prcomp(t(mat.CTA), scale. = use_scale)
+  
+  # 2. Make a data frame with PCA results and batch
+  pca_df <- data.frame(pca$x, batch = batch)
+  
+  # 3. Variance explained by each PC
+  var_explained <- (pca$sdev^2) / sum(pca$sdev^2)
+  
+  # 4. Run ANOVA for the first few PCs to see how much variance batch explains
+  for (i in 1:5) {  # First 5 PCs
+    model <- aov(pca_df[, i] ~ pca_df$batch)
+    ss_batch <- summary(model)[[1]]["pca_df$batch", "Sum Sq"]
+    ss_total <- sum(summary(model)[[1]][, "Sum Sq"])
+    cat("PC", i, "(", round(var_explained[i] * 100, 2), "% variance): ",
+        round(ss_batch / ss_total * 100, 2), paste0("% explained by selected variable:", var_name ," \n"))
+  }
+}
+
+
+create_color_pal <- function(variable) {
+  #function to created a named list for coloring the annotation in the heatmap (pheatmap)
+  
+  no_of_colors <- length(unique(variable))
+  colorful_palette <- rainbow(no_of_colors)
+  vals <- colorful_palette
+  keys <- unique(variable)
+  names(vals) <- keys
+  
+  return(vals)
+}
+
+create_heatmap <- function(spe, assay.name, batch, var_of_interest, title = "", ntop = 100) {
+  
+  mat <- assay(spe, assay.name)
+  
+  # drop zero-variance genes
+  nz <- apply(mat, 1, sd, na.rm = TRUE) > 0
+  mat <- mat[nz, , drop = FALSE]
+  
+  # keep top variable genes 
+  vars <- apply(mat, 1, var, na.rm = TRUE)
+  keep <- order(vars, decreasing = TRUE)[seq_len(min(ntop, length(vars)))]
+  mat <- mat[keep, , drop = FALSE]
+  
+
+  # row z-score
+  mat_z <- t(scale(t(mat), center = TRUE, scale = TRUE))
+  
+  # clip to improve contrast
+  mat_z[mat_z > 3] <- 3
+  mat_z[mat_z < -3] <- -3
+  
+  # annotations
+  anno_col <- data.frame(
+    SlideName    = spe[[batch]],
+    SegmentLabel = spe[[var_of_interest]],
+    row.names    = colnames(mat_z)
+  )
+  anno_colors <- list(
+    SlideName    = create_color_pal(spe[[batch]]),
+    SegmentLabel = create_color_pal(spe[[var_of_interest]])
+  )    
+  
+  
+  #we transpose to get samples on columns
+  p <- pheatmap(mat_z, 
+           scale = 'none', 
+           cluster_rows = F, 
+           cluster_cols = T,  show_rownames = F, show_colnames = F,
+           fontsize_row = 5, fontsize_col = 8,
+           fontsize = 8,
+           clustering_distance_rows = 'euclidean',
+           clustering_method = 'ward.D2',
+           treeheight_row = 30,
+           annotation_col = anno_col,
+           annotation_colors = anno_colors,
+           border_color = 'NA',
+           main = title)
+  
+  print(p)
+
+}
+
+plot_variance_by_linear_model <- function(spe, assay_names = c("counts","logcounts"), batch_name = "SlideName", var_of_interest_name = "SegmentLabel", ylim = c(0,1)) {
+  #taken from https://evayiwenwang.github.io/Managing_batch_effects/eval.html
+  
+  batch <- spe[[batch_name]]
+  var_of_interest <- spe[[var_of_interest_name]]
+  
+
+  
+  data.form <- ~ batch + var_of_interest  
+  
+  data.info <- data.frame(
+                        batch          = factor(spe[[batch_name]]),
+                        var_of_interest = factor(spe[[var_of_interest_name]]),
+                        row.names      = colnames(spe),
+                        check.names    = FALSE
+                      )
+  
+  rownames(data.info) <- colnames(spe)
+  
+  
+  print(paste0("There are: ", length(assay_names), " assays specified"))
+  
+  assay_results <- lapply(assay_names, function(a) {
+    vp <- fitExtractVarPartModel(exprObj = assay(spe, a),
+                                 formula = data.form, data = data.info)
+    vm <- as.matrix(vp[, c("batch", "var_of_interest")])
+    data.frame(
+      variance = as.vector(vm),
+      Type     = rep(c(batch_name, var_of_interest_name), each = nrow(vm)),
+      method   = a,
+      stringsAsFactors = FALSE
+    )
+  }) |> do.call(rbind, args = _)
+  
+
+  # reorder levels  
+  assay_results$method <- factor(assay_results$method, 
+                                  levels = unique(assay_results$method))
+  
+  
+  assay_results$variance <- as.numeric(as.character(assay_results$variance))
+  
+  
+  #plot
+  
+  p <- ggplot(assay_results, aes(x = Type, y = variance, fill = Type)) + 
+  geom_boxplot() + facet_grid(cols = vars(method)) + theme_bw() + 
+  theme(axis.text.x = element_text(angle = 60, hjust = 1), 
+        strip.text = element_text(size = 12), panel.grid = element_blank(), 
+        axis.text = element_text(size = 12), axis.title = element_text(size = 15), 
+        legend.title = element_text(size = 15), legend.text = element_text(size = 12)) + 
+  labs(x = 'Type', y = 'Proportion Variance', name = 'Type') + ylim(ylim)
+  
+  print(p)
+}
+
+```
+
+## Initial exploration
+
+### PCA
+
+#### Slide name
+
+```{r}
+drawPCA(spe, assay = 2, col = SlideName)
+```
+
+#### Site
+
+```{r}
+spe$Site <- sapply(strsplit(spe$SlideName, "-"), `[`, 1)
+drawPCA(spe, assay = 2, col = Site)
+```
+
+#### Stain day
+
+```{r}
+stain_days = "../../data/MCL2&3_stain_days.xlsx"
+stain_days <- read_excel(stain_days, sheet = 1) %>% as.data.frame()
+stain_days$`Stain day` <- as.factor(stain_days$`Stain day`)
+
+metadata <- colData(spe) %>% as.data.frame()
+
+metadata <- metadata %>%
+  left_join(stain_days, by = "SlideName")
+
+colData(spe)$Stain.day <- metadata$`Stain day`
+
+drawPCA(spe, assay = 2, col = Stain.day)
+```
+
+#### Segmentlabel
+
+```{r}
+
+drawPCA(spe, assay = 2, col = SegmentLabel)
+
+```
+
+### Relative log expression distribution
+
+#### Raw data
+
+```{r}
+plotRLExpr(spe, ordannots = "SlideName", assay = 1, color = SlideName) 
+```
+
+```{r}
+plotRLExpr(spe, ordannots = "Site", assay = 1, color = Site) 
+```
+
+```{r}
+plotRLExpr(spe, ordannots = "Site", assay = 1, color = Stain.day) 
+```
+
+#### log cpm
+
+```{r}
+plotRLExpr(spe, ordannots = "SlideName", assay = 2, color = SlideName) 
+```
+
+```{r}
+plotRLExpr(spe, ordannots = "Site", assay = 2, color = Site) 
+```
+
+```{r}
+plotRLExpr(spe, ordannots = "Site", assay = 2, color = Stain.day)
+```
+
+## Scaling
+
+### Area
+
+Create scaling factors
+
+```{r}
+SegmentLabel_area <- colData(spe) %>% as.data.frame() %>%
+  select(SegmentLabel, AOISurfaceArea)
+
+head(SegmentLabel_area)
+```
+
+```{r}
+
+library(EnvStats)
+
+# Geometric mean calculation
+# Calculate the required statistics across all segments
+all_segments_stats <- data.frame(
+  geometric_mean = geoMean(SegmentLabel_area$AOISurfaceArea)
+)
+
+# Calculate scaling factors for each segment based on each statistic
+SegmentLabel_area <- SegmentLabel_area %>%
+  mutate(
+    scale_geom_mean_area = all_segments_stats$geometric_mean / AOISurfaceArea
+  )
+
+
+
+colOrder <- assay(spe, "counts") %>% as.data.frame() %>% colnames()
+
+# check that we have the same order
+all(colOrder == rownames(SegmentLabel_area))
+```
+
+```{r}
+
+
+exp.m <- assay(spe, "counts") %>% t()  #transposing to have the correct matrix multiplication
+scale_geom_mean_area <- (exp.m * SegmentLabel_area$scale_geom_mean_area) %>% t()
+assays(spe)[["scaled_geomMean_area"]] <- scale_geom_mean_area
+```
+
+## Normalization
+
+```{r}
+#TMM + CPM
+# y <- edgeR::SE2DGEList(spe), working on raw counts
+# assay(spe, "logcounts") <- edgeR::calcNormFactors(y) |>
+#        (\(.) edgeR::cpm(., log = TRUE))()
+# So, normalize with TMM and then use CPM and log transform (if log = TRUE)
+spe_tmm <- geomxNorm(spe, method = "TMM", log = TRUE) #"TMM", "RPKM", "TPM", "CPM", "upperquartile", "sizefactor"
+
+# Same for upperquartile being converted to CPM and logged
+spe_upperquartile <- geomxNorm(spe, method = "upperquartile", log = TRUE) #"TMM", "RPKM", "TPM", "CPM", "upperquartile", "sizefactor"
+
+mat.CTA <- log2(assay(spe, "counts")) #cyclic assumes log2 <- fine, not 0 values present
+spe_cyclic_loess <- limma::normalizeCyclicLoess(mat.CTA, method = "fast")
+
+mat.CTA <- log2(assay(spe, "scaled_geomMean_area")) #cyclic assumes log2
+spe_areascaling_cyclic_loess <- limma::normalizeCyclicLoess(mat.CTA, method = "fast")
+```
+
+## RLE
+
+### TMM
+
+```{r, fig.fullwidth=TRUE}
+#TMM
+plotRLExpr(spe_tmm, assay = "logcounts", color = SlideName) + ggtitle("TMM")
+```
+
+### upperquartile
+
+```{r, fig.fullwidth=TRUE}
+#upperquartile
+plotRLExpr(spe_upperquartile, assay = "logcounts", color = SlideName) + ggtitle("upperquartile")
+```
+
+### cyclic loess
+
+```{r, fig.fullwidth=TRUE}
+#cyclic loess
+spe_cyclic_loess <- SpatialExperiment(assay=list(counts=spe_cyclic_loess)) 
+colData(spe_cyclic_loess) <- colData(spe)
+rowData(spe_cyclic_loess) <- rowData(spe)
+plotRLExpr(spe_cyclic_loess, assay = 1, color = SlideName) + ggtitle("cyclic loess")
+```
+
+### cyclic loess + area scaling
+
+```{r, fig.fullwidth=TRUE}
+#cyclic loess
+spe_areascaling_cyclic_loess <- SpatialExperiment(assay=list(counts=spe_areascaling_cyclic_loess)) 
+colData(spe_areascaling_cyclic_loess) <- colData(spe)
+rowData(spe_areascaling_cyclic_loess) <- rowData(spe)
+plotRLExpr(spe_areascaling_cyclic_loess, assay = 1, color = SlideName) + ggtitle("area scaling + cyclic loess")
+```
+
+## PCA
+
+```{r}
+set.seed(100)
+
+spe <- scater::runPCA(spe, assay.type = "logcounts")
+pca_results <- reducedDim(spe, "PCA")
+
+spe_tmm <- scater::runPCA(spe_tmm, assay.type = "logcounts")
+pca_results_tmm <- reducedDim(spe_tmm, "PCA")
+
+spe_upperquartile <- scater::runPCA(spe_upperquartile, assay.type = "logcounts")
+pca_results_upperquartile <- reducedDim(spe_upperquartile, "PCA")
+
+spe_cyclic_loess <- scater::runPCA(spe_cyclic_loess, assay.type = "counts")
+pca_results_cyclic_loess <- reducedDim(spe_cyclic_loess, "PCA")
+
+spe_areascaling_cyclic_loess  <- scater::runPCA(spe_areascaling_cyclic_loess, assay.type = "counts")
+pca_results_areascaling_cyclic_loess <- reducedDim(spe_areascaling_cyclic_loess, "PCA")
+```
+
+### Slide name
+
+```{r}
+plotPairPCA(spe_tmm, assay = "logcounts", col = SlideName, 
+            precomputed = pca_results_tmm, n_dimension = 4, title = "TMM") 
+
+plotPairPCA(spe_upperquartile, assay = "logcounts", col = SlideName, 
+            precomputed = pca_results_upperquartile, n_dimension = 4, title = "upperquartile") 
+
+
+plotPairPCA(spe_cyclic_loess, assay = "counts", col = SlideName, 
+            precomputed = pca_results_cyclic_loess, n_dimension = 4, title = "cyclic loess") 
+
+plotPairPCA(spe_areascaling_cyclic_loess, assay = "counts", col = SlideName, 
+            precomputed = pca_results_areascaling_cyclic_loess, n_dimension = 4, title = "area scaling + cyclic loess") 
+```
+
+### Site
+
+```{r}
+plotPairPCA(spe_tmm, assay = "logcounts", col = Site, 
+            precomputed = pca_results_tmm, n_dimension = 4, title = "TMM") 
+
+plotPairPCA(spe_upperquartile, assay = "logcounts", col = Site, 
+            precomputed = pca_results_upperquartile, n_dimension = 4, title = "upperquartile") 
+
+
+plotPairPCA(spe_cyclic_loess, assay = "counts", col = Site, 
+            precomputed = pca_results_cyclic_loess, n_dimension = 4, title = "cyclic loess") 
+
+plotPairPCA(spe_areascaling_cyclic_loess, assay = "counts", col = Site, 
+            precomputed = pca_results_areascaling_cyclic_loess, n_dimension = 4, title = "area scaling + cyclic loess") 
+```
+
+### Segment
+
+```{r}
+plotPairPCA(spe_tmm, assay = "logcounts", col = SegmentLabel, 
+            precomputed = pca_results_tmm, n_dimension = 4, title = "TMM") 
+
+plotPairPCA(spe_upperquartile, assay = "logcounts", col = SegmentLabel, 
+            precomputed = pca_results_upperquartile, n_dimension = 4, title = "upperquartile") 
+
+
+plotPairPCA(spe_cyclic_loess, assay = "counts", col = SegmentLabel, 
+            precomputed = pca_results_cyclic_loess, n_dimension = 4, title = "cyclic loess") 
+
+plotPairPCA(spe_areascaling_cyclic_loess, assay = "counts", col = SegmentLabel, 
+            precomputed = pca_results_areascaling_cyclic_loess, n_dimension = 4, title = "area scaling + cyclic loess") 
+
+```
+
+### Check PCA variance
+
+#### TMM
+
+```{r}
+mat.CTA <- assay(spe_tmm, "logcounts")
+check_cont_pca(mat.CTA, spe_tmm$SlideName, "SlideName")
+check_cont_pca(mat.CTA, spe_tmm$SegmentLabel, "SegmentLabel")
+```
+
+#### upperquartile
+
+```{r}
+mat.CTA <- assay(spe_upperquartile, "logcounts")
+check_cont_pca(mat.CTA, spe_upperquartile$SlideName, "SlideName")
+check_cont_pca(mat.CTA, spe_upperquartile$SegmentLabel, "SegmentLabel")
+```
+
+#### cyclic loess
+
+```{r}
+mat.CTA <- assay(spe_cyclic_loess, "counts")
+check_cont_pca(mat.CTA, spe_cyclic_loess$SlideName, "SlideName")
+check_cont_pca(mat.CTA, spe_cyclic_loess$SegmentLabel, "SegmentLabel")
+```
+
+#### cyclic loess + AREA
+
+```{r}
+mat.CTA <- assay(spe_areascaling_cyclic_loess, "counts")
+check_cont_pca(mat.CTA, spe_areascaling_cyclic_loess$SlideName, "SlideName")
+check_cont_pca(mat.CTA, spe_areascaling_cyclic_loess$SegmentLabel, "SegmentLabel")
+```
+
+## Variance by linear model
+
+```{r}
+copy_spe <- spe
+assay(copy_spe, "TMM") <- assay(spe_tmm, "logcounts")
+assay(copy_spe, "upperquartile") <- assay(spe_upperquartile, "logcounts")
+assay(copy_spe, "cyclic_loess") <- assay(spe_cyclic_loess, "counts")
+assay(copy_spe, "areaScaling_cyclic_loess") <- assay(spe_areascaling_cyclic_loess, "counts")
+```
+
+```{r}
+plot_variance_by_linear_model(copy_spe, assay_names = c("counts", "logcounts", "TMM", "upperquartile", "cyclic_loess"))
+```
+
+## Density plots
+
+```{r}
+#TMM
+mat.CTA <- assay(spe_tmm, "logcounts")
+limma::plotDensities(mat.CTA, group = spe_tmm$SlideName,  legend = "topright",
+                     main = "TMM")
+```
+
+```{r}
+#upperquartile
+mat.CTA <- assay(spe_upperquartile, "logcounts")
+limma::plotDensities(mat.CTA, group = spe_upperquartile$SlideName,  legend = "topright",
+                     main = "spe_upperquartile")
+```
+
+```{r}
+#cyclic loess
+mat.CTA <- assay(spe_cyclic_loess, "counts")
+
+limma::plotDensities(mat.CTA, group = spe_upperquartile$SlideName,  legend = "topright",
+                     main = "cyclic loess")
+```
+
+```{r}
+#area scaling + cyclic loess
+mat.CTA <- assay(spe_areascaling_cyclic_loess, "counts")
+
+limma::plotDensities(mat.CTA, group = spe_upperquartile$SlideName,  legend = "topright",
+                     main = "area scaling + cyclic loess")
+```
+
+## Summary statistics
+
+```{r}
+
+
+assay(spe_cyclic_loess, "logcounts") <- assay(spe_cyclic_loess, "counts")
+assay(spe_areascaling_cyclic_loess, "logcounts") <- assay(spe_areascaling_cyclic_loess, "counts")
+
+spe_list <- list(spe, spe_tmm, spe_upperquartile, spe_cyclic_loess, spe_areascaling_cyclic_loess)
+
+plotClusterEvalStats(spe_list = spe_list,
+                     bio_feature_name = "SegmentLabel",
+                     batch_feature_name = "SlideName",
+                     data_names = c("Raw","TMM","UP", "CL", "AS+CL"))
+```
+
+```{r}
+assay(spe, "cyclic_loess") <- assay(spe_cyclic_loess, "counts")
+assay(spe, "areaScaling_cyclic_loess") <- assay(spe_areascaling_cyclic_loess, "counts")
+
+assay(spe, "TMM") <- assay(spe_tmm, "logcounts")
+assay(spe, "upperquartile") <- assay(spe_upperquartile, "logcounts")
+```
+
+## Batch correction
+
+### limma removebatch
+
+#### On long cpm
+
+```{r}
+spe_limmaB <-geomxBatchCorrection(spe,
+                       batch = colData(spe)$SlideName, method = "Limma",
+                       design = model.matrix(~SegmentLabel, data = colData(spe)))
+```
+
+#### PCA
+
+```{r}
+set.seed(100)
+spe_limmaB <- scater::runPCA(spe_limmaB, assay.type = "logcounts")
+pca_results_limma <- reducedDim(spe_limmaB, "PCA")
+```
+
+```{r}
+plotPairPCA(spe_limmaB, assay = "logcounts", col = SlideName, 
+            precomputed = pca_results_limma, n_dimension = 4, title = "RUV4 - SlideName") 
+plotPairPCA(spe_limmaB, assay = "logcounts", col = SegmentLabel, 
+            precomputed = pca_results_limma, n_dimension = 4, title = "RUV4 - Segment") 
+plotPairPCA(spe_limmaB, assay = "logcounts", col = Site, 
+            precomputed = pca_results_limma, n_dimension = 4, title = "RUV4 - Site") 
+```
+
+```{r}
+mat.CTA <- assay(spe_limmaB, "logcounts")
+check_cont_pca(mat.CTA, spe_limmaB$SlideName)
+check_cont_pca(mat.CTA, spe_limmaB$SegmentLabel)
+```
+
+### Density plots
+
+```{r}
+mat.CTA <- assay(spe_limmaB, "logcounts")
+plotDensity(mat.CTA, main="limma", xlab="log expression")
+```
+
+#### RLE
+
+```{r, fig.fullwidth=TRUE}
+scater::plotRLE(spe_limmaB, assay.type = "logcounts", color_by = "SlideName")
+```
+
+#### On TMM cpm
+
+```{r}
+spe_limmaB_tmm <-geomxBatchCorrection(spe_tmm,
+                       batch = colData(spe_tmm)$SlideName, method = "Limma",
+                       design = model.matrix(~SegmentLabel, data = colData(spe_tmm)))
+```
+
+#### PCA
+
+```{r}
+set.seed(100)
+spe_limmaB_tmm <- scater::runPCA(spe_limmaB_tmm, assay.type = "logcounts")
+pca_results_limma <- reducedDim(spe_limmaB_tmm, "PCA")
+```
+
+```{r}
+plotPairPCA(spe_limmaB_tmm, assay = "logcounts", col = SlideName, 
+            precomputed = pca_results_limma, n_dimension = 4, title = "TMM + lrb - SlideName") 
+plotPairPCA(spe_limmaB_tmm, assay = "logcounts", col = SegmentLabel, 
+            precomputed = pca_results_limma, n_dimension = 4, title = "TMM + lrb - Segment") 
+plotPairPCA(spe_limmaB_tmm, assay = "logcounts", col = Site, 
+            precomputed = pca_results_limma, n_dimension = 4, title = "TMM + lrb - Site") 
+```
+
+```{r}
+mat.CTA <- assay(spe_limmaB_tmm, "logcounts")
+check_cont_pca(mat.CTA, spe_limmaB_tmm$SlideName)
+check_cont_pca(mat.CTA, spe_limmaB_tmm$SegmentLabel)
+```
+
+### Density plots
+
+```{r}
+mat.CTA <- assay(spe_limmaB_tmm, "logcounts")
+plotDensity(mat.CTA, main="limma", xlab="log expression")
+```
+
+#### RLE
+
+```{r, fig.fullwidth=TRUE}
+scater::plotRLE(spe_limmaB_tmm, assay.type = "logcounts", color_by = "SlideName")
+```
+
+#### On long cpm
+
+```{r}
+spe_limmaB <-geomxBatchCorrection(spe,
+                       batch = colData(spe)$SlideName, method = "Limma",
+                       design = model.matrix(~SegmentLabel, data = colData(spe)))
+```
+
+#### PCA
+
+```{r}
+set.seed(100)
+spe_limmaB <- scater::runPCA(spe_limmaB, assay.type = "logcounts")
+pca_results_limma <- reducedDim(spe_limmaB, "PCA")
+```
+
+```{r}
+plotPairPCA(spe_limmaB, assay = "logcounts", col = SlideName, 
+            precomputed = pca_results_limma, n_dimension = 4, title = "limma - SlideName") 
+plotPairPCA(spe_limmaB, assay = "logcounts", col = SegmentLabel, 
+            precomputed = pca_results_limma, n_dimension = 4, title = "limma - Segment") 
+plotPairPCA(spe_limmaB, assay = "logcounts", col = Site, 
+            precomputed = pca_results_limma, n_dimension = 4, title = "limma - Site") 
+```
+
+```{r}
+mat.CTA <- assay(spe_limmaB, "logcounts")
+check_cont_pca(mat.CTA, spe_limmaB$SlideName)
+check_cont_pca(mat.CTA, spe_limmaB$SegmentLabel)
+```
+
+### Density plots
+
+```{r}
+mat.CTA <- assay(spe_limmaB, "logcounts")
+plotDensity(mat.CTA, main="limma", xlab="log expression")
+```
+
+#### RLE
+
+```{r, fig.fullwidth=TRUE}
+scater::plotRLE(spe_limmaB, assay.type = "logcounts", color_by = "SlideName")
+```
+
+### RUV4
+
+#### On long cpm
+
+```{r}
+spe <- findNCGs(spe, batch_name = "SlideName", top_n = 300)
+
+metadata(spe) |> names()
+```
+
+"Here we can find the best k by using function findBestK to examine the silhouette score of ruv4-normalized count data clustering according to batch from k = 1 to 10, where the score is closing to zero means we are more likely to successfully remove the batch effect from the data."
+
+```{r}
+findBestK(spe, maxK = 10, factor_of_int = "SegmentLabel", NCGs = metadata(spe)$NCGs, factor_batch = "SlideName")
+```
+
+```{r}
+spe_ruv <- geomxBatchCorrection(spe, factors = "SegmentLabel", 
+                   NCGs = metadata(spe)$NCGs, k =6)
+```
+
+#### PCA
+
+```{r}
+set.seed(100)
+
+spe <- scater::runPCA(spe, assay.type = "logcounts")
+pca_results <- reducedDim(spe, "PCA")
+
+spe_ruv <- scater::runPCA(spe_ruv, assay.type = "logcounts")
+pca_results_RUV <- reducedDim(spe_ruv, "PCA")
+```
+
+```{r}
+plotPairPCA(spe_ruv, assay = "logcounts", col = SlideName, 
+            precomputed = pca_results_RUV, n_dimension = 4, title = "RUV4 - SlideName") 
+plotPairPCA(spe_ruv, assay = "logcounts", col = SegmentLabel, 
+            precomputed = pca_results_RUV, n_dimension = 4, title = "RUV4 - Segment") 
+plotPairPCA(spe_ruv, assay = "logcounts", col = Site, 
+            precomputed = pca_results_RUV, n_dimension = 4, title = "RUV4 - Site") 
+```
+
+```{r}
+mat.CTA <- assay(spe_ruv, "logcounts")
+check_cont_pca(mat.CTA, spe_ruv$SlideName)
+check_cont_pca(mat.CTA, spe_ruv$SegmentLabel)
+```
+
+### Density plots
+
+```{r}
+mat.CTA <- assay(spe_ruv, "logcounts")
+plotDensity(mat.CTA, main="RUV", xlab="log expression")
+```
+
+#### RLE
+
+```{r, fig.fullwidth=TRUE}
+scater::plotRLE(spe_ruv, assay.type = "logcounts", color_by = "SlideName")
+
+```
+
+#### On cyclic loess
+
+```{r}
+assays(spe)
+```
+
+```{r}
+spe_CL_RUV <- findNCGs(spe, n_assay = 4, batch_name = "SlideName", top_n = 300)
+assay(spe_CL_RUV, 2) <- assay(spe, "cyclic_loess")
+
+metadata(spe_CL_RUV) |> names()
+```
+
+```{r}
+findBestK(spe_CL_RUV, maxK = 10, factor_of_int = "SegmentLabel", NCGs = metadata(spe_CL_RUV)$NCGs, factor_batch = "SlideName")
+```
+
+```{r}
+spe_CL_RUV <- geomxBatchCorrection(spe_CL_RUV, factors = "SegmentLabel", 
+                   NCGs = metadata(spe_CL_RUV)$NCGs, k = 6)
+```
+
+#### PCA
+
+```{r}
+set.seed(100)
+
+
+spe_CL_RUV <- scater::runPCA(spe_CL_RUV, assay.type = "logcounts")
+pca_results_CL_RUV <- reducedDim(spe_CL_RUV, "PCA")
+```
+
+```{r}
+plotPairPCA(spe_CL_RUV, assay = "logcounts", col = SlideName, 
+            precomputed = pca_results_CL_RUV, n_dimension = 4, title = "CL + RUV4 - SlideName") 
+plotPairPCA(spe_CL_RUV, assay = "logcounts", col = SegmentLabel, 
+            precomputed = pca_results_CL_RUV, n_dimension = 4, title = "CL + RUV4 - Segment") 
+plotPairPCA(spe_CL_RUV, assay = "logcounts", col = Site, 
+            precomputed = pca_results_CL_RUV, n_dimension = 4, title = "CL + RUV4 - Site") 
+```
+
+```{r}
+mat.CTA <- assay(spe_CL_RUV, "logcounts")
+check_cont_pca(mat.CTA, spe_CL_RUV$SlideName, "SlideName")
+check_cont_pca(mat.CTA, spe_CL_RUV$SegmentLabel, "SegmentLabel")
+```
+
+### Density plots
+
+```{r}
+mat.CTA <- assay(spe_CL_RUV, "logcounts")
+plotDensity(mat.CTA, main="CL + RUV", xlab="log expression")
+```
+
+#### RLE
+
+```{r, fig.fullwidth=TRUE}
+scater::plotRLE(spe_CL_RUV, assay.type = "logcounts", color_by = "SlideName")
+```
+
+#### On TMM
+
+```{r}
+assays(spe)
+```
+
+```{r}
+spe_tmm_RUV <- findNCGs(spe, n_assay = 6, batch_name = "SlideName", top_n = 300)
+assay(spe_tmm_RUV, 2) <- assay(spe, "cyclic_loess")
+
+metadata(spe_tmm_RUV) |> names()
+```
+
+```{r}
+findBestK(spe_tmm_RUV, maxK = 10, factor_of_int = "SegmentLabel", NCGs = metadata(spe_tmm_RUV)$NCGs, factor_batch = "SlideName")
+```
+
+```{r}
+spe_tmm_RUV <- geomxBatchCorrection(spe_tmm_RUV, factors = "SegmentLabel", 
+                   NCGs = metadata(spe_tmm_RUV)$NCGs, k = 6)
+```
+
+#### PCA
+
+```{r}
+set.seed(100)
+
+
+spe_tmm_RUV <- scater::runPCA(spe_tmm_RUV, assay.type = "logcounts")
+pca_results_tmm_RUV <- reducedDim(spe_tmm_RUV, "PCA")
+```
+
+```{r}
+plotPairPCA(spe_tmm_RUV, assay = "logcounts", col = SlideName, 
+            precomputed = pca_results_tmm_RUV, n_dimension = 4, title = "CL + RUV4 - SlideName") 
+plotPairPCA(spe_tmm_RUV, assay = "logcounts", col = SegmentLabel, 
+            precomputed = pca_results_tmm_RUV, n_dimension = 4, title = "CL + RUV4 - Segment") 
+plotPairPCA(spe_tmm_RUV, assay = "logcounts", col = Site, 
+            precomputed = pca_results_tmm_RUV, n_dimension = 4, title = "CL + RUV4 - Site") 
+```
+
+```{r}
+mat.CTA <- assay(spe_tmm_RUV, "logcounts")
+check_cont_pca(mat.CTA, spe_tmm_RUV$SlideName, "SlideName")
+check_cont_pca(mat.CTA, spe_tmm_RUV$SegmentLabel, "SegmentLabel")
+```
+
+### Density plots
+
+```{r}
+mat.CTA <- assay(spe_tmm_RUV, "logcounts")
+plotDensity(mat.CTA, main="TMM + RUV", xlab="log expression")
+```
+
+#### RLE
+
+```{r, fig.fullwidth=TRUE}
+scater::plotRLE(spe_tmm_RUV, assay.type = "logcounts", color_by = "SlideName")
+```
+
+### ComBat
+
+#### Correcting on log CPM
+
+```{r}
+library(sva)
+
+pheno <- colData(spe)
+edata <- assay(spe, "logcounts")
+batch <- pheno$SlideName
+
+#mod = model.matrix(~as.factor(SegmentLabel), data=pheno)
+
+# parametric adjustment
+combat_edata1 <- ComBat(dat=edata, batch=batch, mod=NULL, par.prior=TRUE, prior.plots=FALSE)
+```
+
+```{r}
+assay(spe, "ComBat") <- combat_edata1
+
+spe_combat <- spe
+assay(spe_combat, "logcounts") <- assay(spe, "ComBat")
+```
+
+#### PCA
+
+```{r}
+set.seed(100)
+
+spe_combat <- scater::runPCA(spe_combat, assay.type = "logcounts")
+pca_results_combat <- reducedDim(spe_combat, "PCA")
+
+```
+
+```{r}
+plotPairPCA(spe_combat, assay = "logcounts", col = SlideName, 
+            precomputed = pca_results_combat, n_dimension = 4, title = "ComBat - SlideName") 
+plotPairPCA(spe_combat, assay = "logcounts", col = SegmentLabel, 
+            precomputed = pca_results_combat, n_dimension = 4, title = "ComBat - Segment") 
+plotPairPCA(spe_combat, assay = "logcounts", col = Site, 
+            precomputed = pca_results_combat, n_dimension = 4, title = "ComBat - Site") 
+```
+
+```{r}
+mat.CTA <- assay(spe_combat, "logcounts")
+check_cont_pca(mat.CTA, spe_combat$SlideName, "SlideName")
+check_cont_pca(mat.CTA, spe_combat$SegmentLabel, "SegmentLabel")
+```
+
+### Density plots
+
+```{r}
+mat.CTA <- assay(spe_combat, "logcounts")
+plotDensity(mat.CTA, main="ComBat", xlab="log expression")
+```
+
+#### RLE
+
+```{r, fig.fullwidth=TRUE}
+
+scater::plotRLE(spe_combat, assay.type = "logcounts", color_by = "SlideName")
+```
+
+#### Correcting on cyclic loess normalized data
+
+```{r}
+
+pheno <- colData(spe)
+edata <- assay(spe, "cyclic_loess")
+batch <- pheno$SlideName
+
+#mod = model.matrix(~as.factor(SegmentLabel), data=pheno)
+
+# parametric adjustment
+combat_edata1 <- ComBat(dat=edata, batch=batch, mod=NULL, par.prior=TRUE, prior.plots=FALSE) #no mode as the segments are very high in tumor expression (then we don´t know the correction factor entirely..)
+```
+
+```{r}
+assay(spe, "CL_ComBat") <- combat_edata1
+
+spe_CL_combat <- spe
+assay(spe_CL_combat, "logcounts") <- assay(spe, "CL_ComBat")
+```
+
+#### PCA
+
+```{r}
+set.seed(100)
+
+spe_CL_combat <- scater::runPCA(spe_CL_combat, assay.type = "logcounts")
+pca_results_CL_combat <- reducedDim(spe_CL_combat, "PCA")
+
+```
+
+```{r}
+plotPairPCA(spe_CL_combat, assay = "logcounts", col = SlideName, 
+            precomputed = pca_results_CL_combat, n_dimension = 4, title = "CL + ComBat - SlideName") 
+plotPairPCA(spe_CL_combat, assay = "logcounts", col = SegmentLabel, 
+            precomputed = pca_results_CL_combat, n_dimension = 4, title = "CL + ComBat - Segment") 
+plotPairPCA(spe_CL_combat, assay = "logcounts", col = Site, 
+            precomputed = pca_results_CL_combat, n_dimension = 4, title = "CL + ComBat - Site") 
+```
+
+```{r}
+mat.CTA <- assay(spe_CL_combat, "logcounts")
+check_cont_pca(mat.CTA, spe_CL_combat$SlideName, "SlideName")
+check_cont_pca(mat.CTA, spe_CL_combat$SegmentLabel, "SegmentLabel")
+```
+
+### Density plots
+
+```{r}
+mat.CTA <- assay(spe_CL_combat, "logcounts")
+plotDensity(mat.CTA, main="CL + ComBat", xlab="log expression")
+```
+
+#### RLE
+
+```{r, fig.fullwidth=TRUE}
+scater::plotRLE(spe_CL_combat, assay.type = "logcounts", color_by = "SlideName")
+```
+
+#### Correcting on TMM normalized data
+
+```{r}
+
+pheno <- colData(spe)
+edata <- assay(spe, "TMM")
+batch <- pheno$SlideName
+
+#mod = model.matrix(~as.factor(SegmentLabel), data=pheno)
+
+# parametric adjustment
+combat_edata1 <- ComBat(dat=edata, batch=batch, mod=NULL, par.prior=TRUE, prior.plots=FALSE)
+```
+
+```{r}
+assay(spe, "TMM_ComBat") <- combat_edata1
+
+spe_TMM_combat <- spe
+assay(spe_TMM_combat, "logcounts") <- assay(spe, "TMM_ComBat")
+```
+
+#### PCA
+
+```{r}
+set.seed(100)
+
+spe_TMM_combat <- scater::runPCA(spe_TMM_combat, assay.type = "logcounts")
+pca_results_TMM_combat <- reducedDim(spe_TMM_combat, "PCA")
+
+```
+
+```{r}
+plotPairPCA(spe_TMM_combat, assay = "logcounts", col = SlideName, 
+            precomputed = pca_results_TMM_combat, n_dimension = 4, title = "TMM + ComBat - SlideName") 
+plotPairPCA(spe_TMM_combat, assay = "logcounts", col = SegmentLabel, 
+            precomputed = pca_results_TMM_combat, n_dimension = 4, title = "TMM + ComBat - Segment") 
+plotPairPCA(spe_TMM_combat, assay = "logcounts", col = Site, 
+            precomputed = pca_results_TMM_combat, n_dimension = 4, title = "TMM + ComBat - Site") 
+```
+
+```{r}
+mat.CTA <- assay(spe_TMM_combat, "logcounts")
+check_cont_pca(mat.CTA, spe_TMM_combat$SlideName, "SlideName")
+check_cont_pca(mat.CTA, spe_TMM_combat$SegmentLabel, "SegmentLabel")
+
+```
+
+### Density plots
+
+```{r}
+mat.CTA <- assay(spe_TMM_combat, "logcounts")
+plotDensity(mat.CTA, main="TMM + ComBat", xlab="log expression")
+```
+
+#### RLE
+
+```{r, fig.fullwidth=TRUE}
+scater::plotRLE(spe_TMM_combat, assay.type = "logcounts", color_by = "SlideName")
+```
+
+### ComBat_seq
+
+```{r}
+
+pheno <- colData(spe)
+edata <- assay(spe, "counts") %>% as.matrix()
+batch <- pheno$SlideName
+group <- pheno$SegmentLabel
+
+
+# parametric adjustment
+combat_edata1 <- ComBat_seq(edata, batch=batch, group=group, full_mod=TRUE)
+```
+
+```{r}
+assay(spe, "ComBat_seq") <- edgeR::cpm(combat_edata1, log = TRUE)
+
+spe_combat_seq <- spe
+assay(spe_combat_seq, "logcounts") <- assay(spe, "ComBat_seq")
+```
+
+#### PCA
+
+```{r}
+set.seed(100)
+
+spe_combat_seq <- scater::runPCA(spe_combat_seq, assay.type = "logcounts")
+pca_results_combat_seq <- reducedDim(spe_combat_seq, "PCA")
+
+```
+
+```{r}
+plotPairPCA(spe_combat_seq, assay = "logcounts", col = SlideName, 
+            precomputed = pca_results_combat_seq, n_dimension = 4, title = "ComBat seq - SlideName") 
+plotPairPCA(spe_combat_seq, assay = "logcounts", col = SegmentLabel, 
+            precomputed = pca_results_combat_seq, n_dimension = 4, title = "ComBat seq - Segment") 
+plotPairPCA(spe_combat_seq, assay = "logcounts", col = Site, 
+            precomputed = pca_results_combat_seq, n_dimension = 4, title = "ComBat seq - Site") 
+```
+
+```{r}
+mat.CTA <- assay(spe_combat_seq, "logcounts")
+check_cont_pca(mat.CTA, spe_combat_seq$SlideName, "SlideName")
+check_cont_pca(mat.CTA, spe_combat_seq$SegmentLabel, "SegmentLabel")
+```
+
+### Density plots
+
+```{r}
+mat.CTA <- assay(spe_combat_seq, "logcounts")
+plotDensity(mat.CTA, main="ComBat seq", xlab="log expression")
+```
+
+#### RLE
+
+```{r, fig.fullwidth=TRUE}
+scater::plotRLE(spe_combat_seq, assay.type = "logcounts", color_by = "SlideName")
+```
+
+### Evaluation
+
+#### Variance by linear model
+
+```{r}
+copy_spe <- spe
+assay(copy_spe, "RUV4") <- assay(spe_ruv, "logcounts")
+assay(copy_spe, "CL_RUV4") <- assay(spe_CL_RUV, "logcounts")
+assay(copy_spe, "TMM_RUV4") <- assay(spe_tmm_RUV, "logcounts")
+assay(copy_spe, "ComBat") <- assay(spe_combat, "logcounts")
+assay(copy_spe, "CL_ComBat") <- assay(spe_combat, "logcounts")
+assay(copy_spe, "TMM_ComBat") <- assay(spe_TMM_combat, "logcounts")
+assay(copy_spe, "TMM_lrb") <- assay(spe_limmaB_tmm, "logcounts") 
+```
+
+```{r}
+plot_variance_by_linear_model(copy_spe, assay_names = c("counts", "logcounts", "TMM", "upperquartile", "cyclic_loess"), ylim=c(0,0.25))
+```
+
+```{r}
+plot_variance_by_linear_model(copy_spe, assay_names = c("RUV4", "CL_RUV4", "TMM_RUV4", "ComBat", "CL_ComBat", "TMM_ComBat", "TMM_lrb"), ylim=c(0,0.25))
+```
+
+#### Metrics
+
+```{r}
+spe_cyclic_loess <- spe
+assay(spe_cyclic_loess, "logcounts") <- assay(spe, "cyclic_loess")
+
+spe_list <- list(spe, spe_cyclic_loess, spe_ruv, spe_CL_RUV, spe_combat, spe_CL_combat)
+
+plotClusterEvalStats(spe_list = spe_list,
+                     bio_feature_name = "SegmentLabel",
+                     batch_feature_name = "SlideName",
+                     data_names = c("Raw", "CL" ,"R4", "CL+R4", "CB", "CL+CB"))
+```
+
+```{r}
+
+spe_list <- list(spe_cyclic_loess, spe_CL_combat, spe_TMM_combat, spe_limmaB_tmm)
+plotClusterEvalStats(spe_list = spe_list,
+                     bio_feature_name = "SegmentLabel",
+                     batch_feature_name = "SlideName",
+                     data_names = c("CL", "CL+CB" ,"TMM+CB", "TMM+lgb"))
+```
+
+## Heatmap of chosen
+
+### Raw
+
+```{r}
+create_heatmap(spe, "counts", "SlideName", "SegmentLabel", "Raw counts")
+```
+
+### CL+ComBat
+
+```{r}
+create_heatmap(spe, "CL_ComBat", "SlideName", "SegmentLabel", "CL+ComBat log")
+```
+
+## Add back batch correction
+
+```{r}
+assay(spe, "RUV4") <- assay(spe_ruv, "logcounts")
+
+spe$ruv_W1 <- spe_ruv$ruv_W1
+spe$ruv_W2 <- spe_ruv$ruv_W2
+spe$ruv_W3 <- spe_ruv$ruv_W3
+spe$ruv_W4 <- spe_ruv$ruv_W4
+spe$ruv_W5 <- spe_ruv$ruv_W5
+spe$ruv_W6 <- spe_ruv$ruv_W6
+
+
+
+assay(spe, "CL+RUV4") <- assay(spe_CL_RUV, "logcounts")
+
+spe$cl_ruv_W1 <- spe_CL_RUV$ruv_W1
+spe$cl_ruv_W2 <- spe_CL_RUV$ruv_W2
+spe$cl_ruv_W3 <- spe_CL_RUV$ruv_W3
+spe$cl_ruv_W4 <- spe_CL_RUV$ruv_W4
+spe$cl_ruv_W5 <- spe_CL_RUV$ruv_W5
+spe$cl_ruv_W6 <- spe_CL_RUV$ruv_W6
+
+assays(spe)
+```
+
+## Save object
+
+```{r}
+save(spe, file = "../../result/Preprocess_01/unfiltered_normalized_data_02.RData")
+```
+
+```{r}
+sessionInfo()
+```

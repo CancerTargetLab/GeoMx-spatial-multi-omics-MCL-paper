@@ -1,0 +1,76 @@
+---
+title: "Add data to - spe"
+author: "Daniel Nilsson"
+format:
+  html:
+    toc: true
+    embed-resources: true
+    toc-depth: 7
+    toc_float: true
+    toc-location: left
+    code-fold: true
+    warning: false
+    message: false
+    fig-width: 10
+    fig-height: 10 
+    
+    
+editor: visual
+---
+
+## Description
+
+Just a small script to add information to the spe
+
+## Load libraries
+
+```{r message=FALSE, warning=FALSE}
+library(tidyverse)
+
+library(SpatialExperiment)
+```
+
+## Load data
+
+```{r}
+
+#load("../../result/Preprocess_01/normalized_data_02.RData")
+load("../../result/Preprocess_01/unfiltered_normalized_data_02.RData")
+cell_clusters <- read_csv("../../data/patient_clusters_26052025.csv")
+
+```
+
+## Add clusters and change name
+
+```{r}
+
+cell_clusters$TIME <- ifelse(cell_clusters$cluster == 1, "Tc-rich", ifelse(cell_clusters$cluster == 2, "Tumor-rich", "M2-rich") )
+
+cell_clusters <- cell_clusters %>% 
+  mutate(PATID = str_replace_all(Patient, " ", "_")) %>%
+  dplyr::select(-Patient, -cluster)
+                
+cell_clusters %>% head()
+```
+
+```{r}
+colData(spe) <- spe %>% colData() %>% as.data.frame() %>%
+  rownames_to_column("temp") %>%
+  left_join(cell_clusters  %>% dplyr::select(PATID, TIME), 
+            by = "PATID") %>%
+  column_to_rownames("temp") %>% DataFrame()
+
+dim(spe)
+spe <- spe[, !(is.na(spe$Outcome_updated_2024.EFS_TTP_code_2024))] #just in case..
+dim(spe)
+```
+
+## Save data
+
+```{r}
+save(spe, file = "../../result/Preprocess_01/unfiltered_final_data_03.RData")
+```
+
+```{r}
+sessionInfo()
+```

@@ -1,0 +1,215 @@
+---
+title: "Filter segments and probes - GeoMx data"
+author: "Daniel Nilsson"
+format:
+  html:
+    toc: true
+    embed-resources: true
+    toc-depth: 7
+    toc_float: true
+    toc-location: left
+    code-fold: true
+    warning: false
+    message: false
+    fig-width: 10
+    fig-height: 10 
+    
+    
+editor: visual
+---
+
+# Description
+
+[quick start](https://bioconductor.org/packages/release/bioc/vignettes/standR/inst/doc/Quick_start.html) [workflow](https://davislaboratory.github.io/GeoMXAnalysisWorkflow/articles/GeoMXAnalysisWorkflow.html) [bioconductor](https://bioconductor.org/packages/release/bioc/html/standR.html) [SpatialExperiment](http://www.bioconductor.org/packages/release/bioc/html/SpatialExperiment.html) [best practices](https://www.mdpi.com/2072-6694/13/17/4456) [bulk RNA](https://bioinformatics-core-shared-training.github.io/RNAseq-R/rna-seq-preprocessing.nb.html#filtering_to_remove_lowly_expressed_genes)
+
+## Load libraries
+
+```{r message=FALSE, warning=FALSE}
+library(tidyverse)
+library(readxl)
+library(affy)
+library(RUVSeq)
+
+library(SpatialExperiment)
+library(standR)
+library(edgeR)
+library(limma)
+library(reactable)
+library(conflicted)
+conflict_prefer("filter", "dplyr")
+conflict_prefer("select", "dplyr")
+```
+
+## Load data
+
+```{r}
+file_path = "../../data/biological probe qc corrected Dn 21082023.xlsx"
+countFile <- read_excel(file_path, sheet = 3) %>% as.data.frame()
+sampleAnnoFile <- read_excel(file_path, sheet = 1) %>% as.data.frame()
+featureAnnoFile <- read_excel(file_path, sheet = 2) %>% as.data.frame()
+```
+
+## Create spatial experiment
+
+```{r}
+spe <- readGeoMx(countFile, sampleAnnoFile, featureAnnoFile,
+                 NegProbeName = "Negative Probe") #specify the name of the negative probe (differs between CTA and WTA)
+```
+
+### Correct segment label
+
+```{r}
+segmenLabels <- spe$SegmentLabel
+segmenLabels <- gsub("Cd3", "CD3", segmenLabels)
+segmenLabels <- gsub("Cd8", "CD8", segmenLabels)
+segmenLabels <- gsub("Cd20", "CD20", segmenLabels)
+segmenLabels <- gsub("Cd4", "CD3", segmenLabels)
+segmenLabels <- gsub("CD4", "CD3", segmenLabels)
+segmenLabels <- gsub("cd20", "CD20", segmenLabels)
+segmenLabels <- gsub("cd3", "CD3", segmenLabels)
+segmenLabels <- gsub("cd8", "CD8", segmenLabels)
+spe$SegmentLabel <- segmenLabels
+```
+
+### Visualize metadata
+
+```{r}
+library(ggalluvial)
+
+plotSampleInfo(spe, column2plot = c("SlideName","SegmentLabel"))
+```
+
+### Gene level QC
+
+"Using the addPerROIQC function, we can add key statistics to the colData of the object. In this case, argument rm_genes is set to TRUE, with the default settings of min_count = 5 and sample_fraction = 0.9, meaning here we first calculated a expression threshold on logCPM scale (to account for library size differences), then genes that have expression value below the threshold in more than 90% of the ROIs will be removed. The count matrix with the removed gene are stored in the metadata of the object, along with the calculated expression threshold."
+
+```{r}
+dim(spe)
+spe <- addPerROIQC(spe, rm_genes = TRUE)
+dim(spe)
+```
+
+```{r}
+metadata(spe) |> names()
+```
+
+"Using the plotGeneQC function, we can have a look at which were the genes removed and the overall distribution of percentage of non-expressed genes in all ROIs. By default, top 9 genes are plotted here (arranging by mean expression), user can increase the number of plotted genes by changing the top_n parameter.
+
+Moreover, users can order the samples (using parameter ordannots) and color/shape the dots with annotation to find out if these genes are specifically expressed in some samples (e.g. in some tissue types or in some treatment group) so that we may need to retain them."
+
+```{r}
+plotGeneQC(spe, ordannots = "SegmentLabel", col = SegmentLabel, point_size = 2)
+```
+
+## ROI level QC
+
+"Using the plotROIQC function, we are able to visualise some QC statistics in the ROI level, such as library size and cell count (AOINucleiCount) (the default settinngs for this function).
+
+In the ROI level QC, we first aim to identify (if any) ROI(s) that have relatively low library size and low cell count because they are considered as low quality samples due to insufficient sequencing depth or lack of RNA in the chosen region.
+
+In this case, looking at the distribution plots of library size and nuclei count, we don’t see any particular spike in the low ends, rather the distributions are relatively smooth. Looking at the dot plot, library sizes are mostly positively correlate with the nuclei count, with some data have relatively low library size while the nuclei count is reasonable. We therefore can try to draw an filtering threshold at the low end of the library size, in this case XXX. "
+
+```{r}
+plotROIQC(spe, y_threshold = 5000, col = SlideName)
+```
+
+```{r}
+low_lib.size.samples <- spe[,rownames(colData(spe))[!(colData(spe)$lib_size > 5000)]]
+colData(low_lib.size.samples) %>% as.data.frame() %>% reactable()
+```
+
+\^\^keep
+
+## PCA
+
+```{r}
+drawPCA(spe, assay = 2, col = SlideName)
+```
+
+## Add clinical data
+
+```{r}
+clincial_data <- read_xlsx("../../data/MCL23_OnlyGeoMX_updated_parameters_19122024.xlsx") #clinical data
+annotation.data <- read_xlsx("../../data/Annotation template file with PATID_05042024.xlsx", sheet = 2) #sheet for connecting
+```
+
+```{r}
+annotation.data
+```
+
+```{r}
+length(clincial_data$Outcome_updated_2024.New_ID)
+table(clincial_data$myc_20)
+```
+
+### Create PATID column
+
+```{r}
+annotation.data <- annotation.data %>% 
+  mutate(ID = paste0(`Scan Name`, " | ", Roi, " | ", Segment)) %>%
+  dplyr::rename("dcc" = Sample_ID) %>%
+  dplyr::select(ID, PATID, dcc, Hyperion_identifier) 
+
+#create a column that matches the ID column in the 'annotation.data'
+colData(spe) <- colData(spe) %>% as.data.frame() %>% 
+  mutate(ID = paste0(ScanLabel, " | ", ROILabel, " | ", SegmentLabel)) %>% DataFrame()
+
+#filter out so we only have the samples we need
+annotation.data <- annotation.data %>% 
+  dplyr::filter(ID %in% spe$ID)
+
+colData(spe) <- colData(spe) %>% as.data.frame() %>% 
+   mutate(temp = rownames(.)) %>%
+   left_join(annotation.data, by = "ID") %>%
+   dplyr::select(PATID, Hyperion_identifier, everything()) %>%
+   column_to_rownames("temp") %>% DataFrame()
+```
+
+### Tidy up the merging column
+
+```{r}
+#fix the patid column to match the spe experiment
+clincial_data <- clincial_data %>%
+  mutate(PATID = str_replace(Outcome_updated_2024.ID, ":", "_")) %>%  
+  dplyr::select(PATID, everything())
+
+#The column for patient id is not consistent in the given data. Fixing it by adding 1 or 2 zeros before the number
+#to add up with the rest
+# Address numbers with 1 digit
+clincial_data$PATID <- sub("(_)(\\d)$", "\\100\\2", clincial_data$PATID)
+
+# Address numbers with 2 digits
+clincial_data$PATID <- sub("(_)(\\d{2})$", "\\10\\2", clincial_data$PATID)
+
+```
+
+### Add the data to the spatialexperminent
+
+```{r}
+#filter out the samples we need again
+clincial_data <- clincial_data %>% 
+  dplyr::filter(PATID %in% spe$PATID)
+
+colData(spe) <- colData(spe) %>% as.data.frame() %>% 
+   mutate(temp = rownames(.)) %>%
+   left_join(clincial_data, by = "PATID") %>%
+   column_to_rownames("temp") %>% DataFrame()
+
+```
+
+### Filter no clinical data
+
+There are some samples that have no data. We do not want these.
+
+```{r}
+dim(spe)
+spe <- spe[, !(str_starts(spe$PATID, "XXX"))]
+spe <- spe[, !is.na(spe$Outcome_updated_2024.EFS_TTP_code_2024) ]
+dim(spe)
+
+save(spe, file = "../../result/Preprocess_01/spe_unfiltered_01.RData")
+```
+
+```{r}
+sessionInfo()
+```

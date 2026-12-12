@@ -1,0 +1,251 @@
+---
+title: "Create crosstable"
+author: "Daniel Nilsson"
+format:
+  html:
+    toc: true
+    embed-resources: true
+    toc-depth: 7
+    toc_float: true
+    toc-location: left
+    code-fold: true
+    warning: false
+    message: false
+    fig-width: 10
+    fig-height: 10 
+    
+    
+editor: visual
+---
+
+# Load libraries
+
+```{r}
+library(tidyverse) 
+library(SpatialExperiment)
+library(reactable)
+library(readxl)
+library(DT)
+library(forcats)
+library(crosstable)
+library(openxlsx)
+```
+
+# Load spe
+
+```{r}
+load("../../result/Preprocess_01/unfiltered_final_data_03.RData")
+
+hyperion_protein_data <- read_delim("../../data/sox11_gating.csv", delim = ";")
+
+hyperion_protein_data <- hyperion_protein_data %>% 
+  mutate(Patient = gsub(" ", "_", Patient)) %>% 
+  dplyr::rename("PATID" = "Patient") 
+
+colnames(hyperion_protein_data)<- c("PATID", "SOX11_pos")
+
+```
+
+```{r}
+
+#sanity
+coldata.spe <- colData(spe) %>% as.data.frame()
+meta.geomx <- coldata.spe %>%
+  dplyr::select(PATID, PFS_days_2024, Outcome_updated_2024.EFS_TTP_code_2024, TIME) %>%
+  distinct() 
+all(meta.geomx$PATID %in% hyperion_protein_data$PATID)
+
+  
+colData(spe) %>% as.data.frame() %>%
+  dplyr::select(PATID, PFS_days_2024, Outcome_updated_2024.EFS_TTP_code_2024, TIME, SOX11_pos) %>% 
+  distinct() %>%
+  filter(!is.na(TIME)) %>%
+  filter(!is.na(Outcome_updated_2024.EFS_TTP_code_2024))
+```
+
+# Load data
+
+```{r}
+
+clincial.info <- read_xlsx("../../data/databases/MCL2_3/MCL23_updated_parameters_25112025.xlsx") #clinical information
+
+clincial.params <- read_xlsx("../../data/databases/MCL2_3/MCL23_clinical_parameters_updated_2024.xlsx") #clinical parameters
+
+clincial.IHC <- read_xlsx("../../data/JANUARY2020_DATABASE_MCL2_MCL3.xlsx",
+                        sheet = "IHC results") #clinical parameters
+
+```
+
+# Fix patient id column
+
+```{r}
+#fix the patid column to match the spe experiment
+clincial.info <- clincial.info %>%
+  mutate(id = str_replace(id, ":", "_")) 
+
+#The column for patient id is not consistent in the given data. Fixing it by adding 1 or 2 zeros before the number
+#to add up with the rest
+# Address numbers with 1 digit
+clincial.info$id <- sub("(_)(\\d)$", "\\100\\2", clincial.info$id)
+
+# Address numbers with 2 digits
+clincial.info$id <- sub("(_)(\\d{2})$", "\\10\\2", clincial.info$id)
+
+#Do the same for the other ---------------------------------------------------
+
+#fix the patid column to match the spe experiment
+clincial.params <- clincial.params %>%
+  mutate(ID = str_replace(ID, ":", "_")) 
+
+#The column for patient id is not consistent in the given data. Fixing it by adding 1 or 2 zeros before the number
+#to add up with the rest
+# Address numbers with 1 digit
+clincial.params$ID <- sub("(_)(\\d)$", "\\100\\2", clincial.params$ID)
+
+# Address numbers with 2 digits
+clincial.params$ID <- sub("(_)(\\d{2})$", "\\10\\2", clincial.params$ID)
+
+```
+
+```{r}
+all_pats <- unique(hyperion_protein_data$PATID, spe$PATID)
+
+all_pats <- all_pats[!str_starts(string = all_pats, "XXX_")] #remove removed samples
+
+length(all_pats)
+```
+
+# Cross Table - entire dataset
+
+[crosstable function](https://danchaltiel.github.io/crosstable/)
+
+## Load data
+
+## Create column for sampled data
+
+```{r}
+
+
+clincial.info.filtered <- clincial.info %>% 
+  mutate(Patients = ifelse(id %in% all_pats, "Sampled", "Not sampled"))
+
+clincial.params.filtered <- clincial.params %>% 
+  mutate(Patients = ifelse(ID %in% all_pats, "Sampled", "Not sampled"))
+
+```
+
+```{r}
+clincial.info.filtered %>%
+  filter(Patients == "Not sampled") %>%
+  filter(!is.na(Sequencing_TP53_Mutation))
+```
+
+## Extract data
+
+What we need:
+
+-   Gender - \<65, \>65
+-   Age - Male Female
+-   Ki-67 - \<30%, \>30% **Ki67 column**
+-   Morphology - Classic, Non-classic, Missing **Blastoid**
+-   MIPI...4 risk group - Low, Intermediate, High, Missing
+-   TP53/p53 - Wildtype, Mutated/Overexpressed, Missing
+-   POD24 - \<24 months, \> 24 months
+
+```{r}
+
+
+cutoff <- 365.25*2 #24 months
+
+clincial.info.subset <- clincial.info.filtered %>% 
+  mutate(
+    POD24 = case_when(
+      EFS_TTP_code_2024 == 1 & PFS_days_2024 <= cutoff ~ 0,   # event within 2 years
+      PFS_days_2024 >= cutoff              ~ 1,   # followed at least 2 years (event after 2y or censored after 2y)
+      EFS_TTP_code_2024 == 0 & PFS_days_2024 < cutoff  ~ NA_real_  # censored early: status unknown
+    ),
+    POD24 = factor(POD24, levels = c(0, 1), labels = c("<2y", ">=2y"))
+  )  %>%
+  mutate(Ki67 = ifelse(Ki67 < 30, "<30", paste0(intToUtf8(8805), "30"))) %>%
+  mutate(Ki67 = ifelse(is.na(Ki67), NA_real_, Ki67)) %>%
+  dplyr::select(id, Age, Gender, Blastoid, Sequencing_TP53_Mutation, Ki67, POD24, Patients)
+
+clincial.info.subset$Blastoid <- factor(clincial.info.subset$Blastoid, level = c("0", "1"))
+clincial.info.subset$Sequencing_TP53_Mutation <- factor(clincial.info.subset$Sequencing_TP53_Mutation, level = c("0", "1"))
+
+clincial.info.subset <- clincial.info.subset %>%
+  mutate(
+    # 1. character columns -> convert to factor first so both types are handled the same way
+    across(where(is.character), as.factor),
+    # 2. all factor columns (except your outcome) -> NA becomes a "Missing" level
+    across(where(is.factor) & !POD24,
+           ~ fct_na_value_to_level(.x, level = NA_real_))
+  )
+
+```
+
+```{r}
+clincial.params.subset <- clincial.params.filtered %>%
+  dplyr::select(ID, MIPI_group) %>%
+  dplyr::rename("MIPI" = "MIPI_group") %>%
+  mutate(MIPI = factor(MIPI, levels = c("1", "2", "3")))  %>%
+  mutate(MIPI = ifelse(MIPI ==  "1", "Low", 
+                       ifelse(MIPI == "2", "Intermediate", 
+                              ifelse(MIPI == "3", "High", NA_real_))))
+
+
+
+clincial.params.subset <- clincial.params.subset %>%
+  mutate(
+    # 1. character columns -> convert to factor first so both types are handled the same way
+    across(where(is.character), as.factor),
+    # 2. all factor columns (except your outcome) -> NA becomes a "Missing" level
+    across(where(is.factor),
+           ~ fct_na_value_to_level(.x, level = NA_real_))
+  )
+
+clincial.params.subset
+```
+
+```{r}
+
+#create a level for the age as we want to display both categories even though there is zero in one
+levels <- c("65>", paste0(intToUtf8(8804), "65"))
+clincial.info.subset$Age <- ifelse(clincial.info.subset$Age > 65, "65>", paste0(intToUtf8(8804), "65"))
+clincial.info.subset$Age <- factor(clincial.info.subset$Age, levels = levels)
+
+
+#merge datasets
+crosstable.data <- clincial.info.subset %>%
+  left_join(clincial.params.subset, by = c("id"  = "ID") ) %>%
+  select(-id)
+
+#chnage Na to Missing
+levels <- c("Wildtype","Mutated")
+crosstable.data$Sequencing_TP53_Mutation <- ifelse(crosstable.data$Sequencing_TP53_Mutation == "1", "Mutated", 
+                                   ifelse(crosstable.data$Sequencing_TP53_Mutation == "0", "Wildtype", NA_real_))
+crosstable.data$Sequencing_TP53_Mutation <- factor(crosstable.data$Sequencing_TP53_Mutation, levels = levels)
+
+crosstable.data <- crosstable.data %>%
+  dplyr::rename("TP53" = "Sequencing_TP53_Mutation")
+
+my_test_args <- crosstable_test_args()
+my_test_args$show_method  <- TRUE
+
+crosstable(crosstable.data, by = "Patients", total="row", percent_pattern="{n} ({p_col})", percent_digits=0,  test=TRUE,
+          test_args = my_test_args) %>% 
+  crosstable::as_flextable( header_show_n=1:2)
+```
+
+```{r}
+
+crosstable(crosstable.data, by = "Patients", total="row", percent_pattern="{n} ({p_col})", percent_digits=0,  test=TRUE,
+          test_args = my_test_args)  %>% as_workbook(keep_id=FALSE) %>%
+  saveWorkbook(file="../../result/Supplementary/tables/final_crossTable.xlsx")
+```
+
+# Session info
+
+```{r}
+sessionInfo()
+```

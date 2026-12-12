@@ -1,0 +1,316 @@
+---
+title: "Cell type correlation"
+format:
+  html:
+    toc: true
+    embed-resources: true
+    toc-depth: 7
+    toc_float: true
+    toc-location: left
+    code-fold: true
+    warning: false
+    message: false
+    fig-width: 10
+    fig-height: 10 
+    
+    
+editor: visual
+---
+
+# Cell type correlation
+
+# Load Libraries
+
+```{r}
+library(tidyverse)
+library(readxl)
+library(SpatialExperiment)
+library(ggpubr)
+library(patchwork)
+theme_set(theme_bw(base_size = 16))
+```
+
+# Helper functions
+
+```{r}
+
+create_scatterPlot <- function(data, cellType, group = NA, size_theme = NULL) {
+
+  
+  if (is.null(size_theme)) {
+    size_theme <- theme(
+      plot.title = element_text(size = 18, face = "bold"), # Title size
+      axis.title = element_text(size = 16),  # Axis labels size
+      axis.text = element_text(size = 14),   # Tick labels size
+      legend.text = element_text(size = 14), # Legend text size
+      legend.title = element_text(size = 16) # Legend title size
+    )
+  }
+    
+  CORE_cellType <- paste0(cellType, "_CORE")
+  ROI_cellType <- paste0(cellType, "_ROI")
+  
+  xLabel = paste0("CORE ", cellType, " count")
+  yLabel = paste0("ROI ", cellType, " count")
+  
+  if (is.na(group)) {
+    data %>%
+      filter(!is.na(ROI)) %>%
+      ggplot(aes(!!sym(CORE_cellType), !!sym(ROI_cellType))) + 
+      geom_point() + 
+      geom_smooth(mapping = aes(x = !!sym(CORE_cellType), y = !!sym(ROI_cellType)), method = "lm", 
+                  se = FALSE, color = "blue", inherit.aes = FALSE) +  
+      stat_cor(mapping = aes(x = !!sym(CORE_cellType), y = !!sym(ROI_cellType)), method = "pearson",
+               inherit.aes = FALSE) +
+      xlab(xLabel) + 
+      ylab(yLabel) + size_theme
+  } else {
+    data %>%
+      filter(!is.na(ROI)) %>%
+      ggplot(aes(!!sym(CORE_cellType), !!sym(ROI_cellType)), color = group) + 
+      geom_point() + 
+      geom_smooth(mapping = aes(x = !!sym(CORE_cellType), y = !!sym(ROI_cellType)), method = "lm", 
+                  se = FALSE, color = "blue", inherit.aes = FALSE) +  
+      stat_cor(mapping = aes(x = !!sym(CORE_cellType), y = !!sym(ROI_cellType)), method = "pearson",
+               inherit.aes = FALSE) +
+      xlab(xLabel) + 
+      ylab(yLabel) + size_theme    
+  }
+}
+
+```
+
+# Load Data
+
+```{r}
+hyperion_ROI <- read_csv2("../../data/09_roi_cell_counts.csv") 
+hyperion_core <- read_csv("../../data/07_celltype_freq_31082026.csv")
+```
+
+```{r}
+hyperion_ROI
+hyperion_core
+```
+
+# Fix columns
+
+## ROI data
+
+```{r}
+hyperion_ROI <- hyperion_ROI %>% 
+  separate(roi_name, into = c("PATID", "COREID", "ROI"), sep = ":", fill = "right") %>%
+  mutate(PATID = gsub(" ", "_", PATID)) %>%
+  mutate(total = rowSums(across(Tumor:`M2 Macrophages`))) %>%
+  mutate(across(Tumor:`M2 Macrophages`, ~ .x / total)) %>%
+  select(-total)
+
+hyperion_ROI<- hyperion_ROI %>%
+  filter(!str_starts(PATID, "XXX"))
+```
+
+## Core data
+
+```{r}
+hyperion_core <- hyperion_core %>% 
+  mutate(PATID = gsub(" ", "_", Patient)) %>%
+  select(-Patient)
+
+colnames(hyperion_core)[-length(hyperion_core)]
+
+hyperion_core<- hyperion_core %>%
+  filter(!str_starts(PATID, "XXX"))
+```
+
+```{r}
+colnames(hyperion_ROI)[4:length(hyperion_ROI)] <- colnames(hyperion_core)[-length(hyperion_core)]
+```
+
+# Link data
+
+```{r}
+combined_data <- hyperion_core %>%
+  left_join(hyperion_ROI, by = join_by("PATID"), suffix = c("_CORE", "_ROI")) %>%
+  dplyr::select(PATID, COREID, ROI, everything())
+
+combined_data
+```
+
+# Correlate cell types
+
+Keep in mind that ONE core can have multiple ROIs
+
+::: panel-tabset
+## Tumor
+
+```{r}
+create_scatterPlot(combined_data, "Tumor")
+```
+
+## CD8 T (PD1-)
+
+```{r}
+create_scatterPlot(combined_data, "CD8 T (PD1-)")
+```
+
+## CD8 T (PD1+)
+
+```{r}
+create_scatterPlot(combined_data, "CD8 T (PD1+)")
+```
+
+## CD4 T (PD1-)
+
+```{r}
+create_scatterPlot(combined_data, "CD4 T (PD1-)")
+```
+
+## CD4 T (PD1+)
+
+```{r}
+create_scatterPlot(combined_data, "CD4 T (PD1+)")
+```
+
+## Follicle
+
+```{r}
+create_scatterPlot(combined_data, "Follicle")
+```
+
+## Stroma
+
+```{r}
+create_scatterPlot(combined_data, "Stroma")
+```
+
+## Dendritic
+
+```{r}
+create_scatterPlot(combined_data, "Dendritic")
+```
+
+## Treg
+
+```{r}
+create_scatterPlot(combined_data, "Treg")
+```
+
+## M1 Macrophage
+
+```{r}
+create_scatterPlot(combined_data, "M1 Macrophage")
+```
+
+## Granulocyte
+
+```{r}
+create_scatterPlot(combined_data, "Granulocyte")
+```
+
+## Monocyte
+
+```{r}
+create_scatterPlot(combined_data, "Monocyte")
+```
+
+## Endothelium
+
+```{r}
+create_scatterPlot(combined_data, "Endothelium")
+```
+
+## M2 Macrophage
+
+```{r}
+create_scatterPlot(combined_data, "M2 Macrophage")
+```
+:::
+
+## One Figure
+
+```{r}
+
+
+create_scatterPlot <- function(data, cellType, group = NULL, size_theme = NULL) {
+  
+  if (is.null(size_theme)) {
+    size_theme <- theme_classic(base_size = 12) +
+      theme(
+        plot.title      = element_text(size = 15, face = "bold", hjust = 0.5),
+        axis.title      = element_text(size = 13),
+        axis.text       = element_text(size = 11, color = "black"),
+        legend.text     = element_text(size = 11),
+        legend.title    = element_text(size = 12),
+        legend.position = "right",
+        panel.grid      = element_blank(),
+        axis.line       = element_line(linewidth = 0.4, color = "black"),
+        axis.ticks      = element_line(linewidth = 0.4, color = "black")
+      )
+  }
+  
+  CORE_cellType <- paste0(cellType, "_CORE")
+  ROI_cellType  <- paste0(cellType, "_ROI")
+  
+  xLabel <- paste0("CORE ", gsub("_", " ", cellType), " count")
+  yLabel <- paste0("ROI ", gsub("_", " ", cellType), " count")
+  
+  plot_data <- data %>% filter(!is.na(ROI))
+  
+  base_aes <- if (!is.null(group)) {
+    aes(x = !!sym(CORE_cellType), y = !!sym(ROI_cellType), color = !!sym(group))
+  } else {
+    aes(x = !!sym(CORE_cellType), y = !!sym(ROI_cellType))
+  }
+  
+  p <- ggplot(plot_data, base_aes) +
+    geom_point(size = 2, alpha = 0.75, shape = 16) +
+    geom_smooth(
+      aes(x = !!sym(CORE_cellType), y = !!sym(ROI_cellType)),
+      method = "lm", se = TRUE, color = "black", fill = "grey70",
+      linewidth = 0.6, inherit.aes = FALSE
+    ) +
+    stat_cor(
+      aes(x = !!sym(CORE_cellType), y = !!sym(ROI_cellType)),
+      method = "pearson", inherit.aes = FALSE,
+      label.x.npc = "left", label.y.npc = "top",
+      size = 3.5
+    ) +
+    labs(title = gsub("_", " ", cellType), x = xLabel, y = yLabel) +
+    theme(aspect.ratio = 1) +
+    size_theme
+  
+  if (!is.null(group)) {
+    p <- p + scale_color_brewer(palette = "Set1")  # colorblind-friendlier than default ggplot hues
+  }
+  
+  p
+}
+
+size_theme <- theme_classic(base_size = 12) +
+  theme(
+    plot.title   = element_text(size = 14, face = "bold", hjust = 0.5),
+    axis.title   = element_text(size = 12),
+    axis.text    = element_text(size = 10, color = "black"),
+    legend.text  = element_text(size = 11),
+    legend.title = element_text(size = 12),
+    panel.grid   = element_blank(),
+    axis.line    = element_line(linewidth = 0.4),
+    axis.ticks   = element_line(linewidth = 0.4)
+  )
+
+cell_types <- colnames(hyperion_core)[-length(hyperion_core)]
+
+plot_list <- lapply(cell_types, function(ct) {
+  create_scatterPlot(combined_data, ct, size_theme = size_theme)
+})
+
+
+# patchwork: clean grid with shared layout, easy to export at high res
+final_plot <- wrap_plots(plot_list, ncol = 3)
+
+ggsave("../../result/Supplementary/Core_vs_ROI/correlation_plots_fig_S17.pdf", final_plot, width = 12, height = 4 * ceiling(length(plot_list)/3), 
+       units = "in", dpi = 600)
+ggsave("../../result/Supplementary/Core_vs_ROI/correlation_plots_fig_S17.png", final_plot, width = 12, height = 4 * ceiling(length(plot_list)/3), 
+       units = "in", dpi = 600)
+
+
+```

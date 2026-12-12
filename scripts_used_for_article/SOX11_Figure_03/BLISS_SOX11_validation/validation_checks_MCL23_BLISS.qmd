@@ -1,0 +1,610 @@
+---
+title: "Validation SOX11 using BLISS cohort"
+author: "Daniel Nilsson"
+format:
+  html:
+    toc: true
+    embed-resources: true
+    toc-depth: 7
+    toc_float: true
+    toc-location: left
+    code-fold: true
+    warning: false
+    message: false
+    fig-width: 10
+    fig-height: 10 
+    
+    
+editor: visual
+---
+
+# Load libraries
+
+```{r message=FALSE, warning=FALSE}
+library(tidyverse) #data manipulation
+library(SpatialExperiment) #Object used for dtoring data
+library(standR) #workfloew package
+library(edgeR) #dge conversion and possibe filter and normalization
+library(limma) #DE analysis
+library(writexl) #writing excel
+library(reshape2)
+library(EnhancedVolcano)
+library(ggrepel)
+library(svglite)
+library(openxlsx)
+library(circlize)
+
+theme_set(theme_bw(base_size = 16))
+```
+
+# Load data
+
+## BLISS
+
+```{r}
+load("../../Preprocess_01/BLISS/bliss_Data.RData")
+
+clinical <- read_xlsx("../../../data/BLISS/Clinicialfeatureslist102.xlsx")
+metadata <- clinical %>%
+  dplyr::select(PATID, `PFS (years)`, PFS.01, `OS (months)`, OS.01)
+
+
+spe <- bliss.spe
+
+assays(spe)
+```
+
+## MCL2-3
+
+```{r}
+load("../../../result/GeoMx_Hyperion/Core_level/Differential_expression_02/SOX11_pos_06112025/limma_voom_fits.RData")
+load("../../../../data/genelists.RData")
+
+CD20.df <- topTable(efit_CD20, coef="low_vs_high", number=Inf, sort.by="P") 
+CD20.df <- CD20.df[rownames(CD20.df) %in% cd20_merged_df$gene, ]
+```
+
+# BLISS - Is cyclin D1 anti-correlated to SOX11 (gene-gene)) in BLISS?
+
+```{r}
+spe_CD20 <- spe[,spe$SegmentLabel == "CD20" ]
+
+meta.exp.m <- spe_CD20 %>% colData() %>%
+  as.data.frame() %>%
+  mutate(PATID = str_remove(PATID, "BLISS_"))
+
+
+
+exp.m <- assay(spe_CD20, "CL_ComBat") %>% t() %>% as.data.frame()
+
+
+#aggregated
+exp.median <- meta.exp.m %>% 
+  rownames_to_column(var = "segID") %>%
+  left_join(exp.m %>% rownames_to_column("segID"), by = "segID") %>%
+  column_to_rownames("segID") %>% 
+  dplyr::group_by(PATID) %>% summarise_if(is.numeric, median) %>%
+  left_join(metadata,  by = "PATID") %>%
+  column_to_rownames("PATID")
+
+
+```
+
+# Check differential expression CD20 segments SOX11
+
+```{r}
+# Compute the 20th percentile
+low_cut <- quantile(exp.m$SOX11, 0.20)
+
+group <- ifelse(exp.m$SOX11 <= low_cut, "low", "high")
+
+spe_cd20$group <- group
+```
+
+```{r}
+#spe_cd20 <- spe[,spe$SegmentLabel =="CD20"]
+assay(spe_cd20, "count") <- assay(spe_cd20, "counts")
+spe_cd20 <- spe_cd20[, !is.na(spe_cd20$group) ] #remove NAs
+dge <- SE2DGEList(spe_cd20)
+    
+dge_object <- normLibSizes(dge,method="none")
+
+
+formula_str <- paste("~ 0 + group  + SlideName")
+design <- model.matrix(as.formula(formula_str), data = dge_object$samples)
+colnames(design) <- make.names(colnames(design))
+colnames(design) <- gsub("group","",colnames(design))  
+
+colnames(design)
+```
+
+```{r}
+keep <- filterByExpr(dge_object, design=design)
+
+cat("filtered out", table(keep)[1], "genes. Number left:", table(keep)[2], fill = TRUE)
+
+dge_all <- dge_object[keep, , keep.lib.sizes = FALSE]
+```
+
+```{r}
+v <- voom(dge_all, normalize.method="cyclicloess", design, plot=TRUE) #"cyclicloess
+corfit <- duplicateCorrelation(v, design, block = dge_all$samples$PATID)
+v <- voom(dge_all, design, normalize.method="cyclicloess", plot=TRUE, block = dge_all$samples$PATID, correlation=corfit$consensus)
+corfit <- duplicateCorrelation(v, design, block = dge_all$samples$PATID)
+
+fit <- lmFit(v, block = dge_all$samples$PATID, correlation = corfit$consensus)
+
+contr.matrix <- makeContrasts(
+  low_vs_high = low - high,
+  levels = design
+)
+
+
+fit_contrast <- contrasts.fit(fit, contrasts = contr.matrix)
+
+
+efit <- eBayes(fit_contrast, robust = FALSE)
+
+```
+
+## Volcano plot
+
+```{r}
+de_results_BvT <- topTable(efit, coef=1, number=Inf, sort.by="P")
+```
+
+```{r}
+de_results_BvT %>%
+  ggplot(aes(P.Value)) + 
+  geom_histogram()
+```
+
+## CD20
+
+```{r}
+library(ggrepel)
+plot_unique <- FALSE
+fdr <- 0.05
+
+#additional functionality for plotting specific genes
+if(plot_unique == FALSE) {
+  de_genes_toptable_BvT <- topTable(efit, coef = 1, sort.by = "P", n = Inf, p.value = fdr)   
+  de_genes_toptable_BvT <- de_genes_toptable_BvT[rownames(de_genes_toptable_BvT) %in% cd20_merged_df$gene, ]
+} else if (plot_unique == TRUE) {
+  de_genes_toptable_BvT <- unique_genes
+  
+}
+
+
+#If we have no significant genes, just return everything (nothing to plot)
+if (is_empty(de_genes_toptable_BvT)) {
+  print("No DEGs to visualize")
+  p <- ggplot()  + theme_void()
+
+} else {
+
+min_logFC <- min(de_results_BvT$logFC, na.rm = TRUE)  #for annotation
+min_adj.P.Val <- min(de_results_BvT$adj.P.Val, na.rm = TRUE)  #for annotation
+max_logFC <- max(de_results_BvT$logFC, na.rm = TRUE)  #for annotation
+
+y_cap <-7.5  # <- set this to whatever ceiling makes sense for your data
+
+#Volcano plot
+p <- de_results_BvT %>% 
+  mutate(DE = ifelse(logFC > 0 & adj.P.Val < fdr, "UP", 
+                     ifelse(logFC < 0 & adj.P.Val < fdr, "DOWN", "NOT DE")),
+         neg_logP = -log10(adj.P.Val),
+         capped = neg_logP > y_cap,
+         neg_logP = pmin(neg_logP, y_cap)) %>%
+  ggplot(aes(x = logFC, y = neg_logP, col = DE)) +   # <- shape removed from here
+  geom_point(aes(shape = capped), size = 1) +         # <- shape added here instead
+  scale_shape_manual(values = c(`FALSE` = 1, `TRUE` = 17), guide = "none") +
+  geom_text_repel(data = de_genes_toptable_BvT %>% 
+                    mutate(DE = ifelse(logFC > 0 & adj.P.Val < fdr, "UP", 
+                                       ifelse(logFC < 0 & adj.P.Val < fdr, "DOWN", "NOT DE")),
+                           neg_logP = -log10(adj.P.Val),
+                           neg_logP = pmin(neg_logP, y_cap)) %>%
+                    rownames_to_column(), aes(label = rowname), max.overlaps = Inf) +
+  theme_bw() +
+  xlab("Log-fold-change") +
+  ylab("-log10 Adjusted p-value") +
+  geom_hline(yintercept = -log10(fdr), linetype = "dashed", color = "black") +
+  annotate("text", x = max_logFC, y = -log10(fdr), 
+           label = paste("FDR =", round(fdr, 4)), vjust = -1, hjust = -0.5) +
+  coord_cartesian(xlim = c(min_logFC, max_logFC), ylim = c(0, y_cap), clip = "off") +
+  #coord_cartesian(xlim = c(min_logFC, max_logFC), ylim = c(0, 7.5), clip = "off") +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "black") +
+  scale_color_manual(values = c("DOWN" = "blue", "NOT DE" = "gray", "UP" = "red")) +
+  theme(text = element_text(size = 15))
+}
+p
+```
+
+```{r}
+ev_highlight_unique_large <- function(df, uniques, title = "", lfc_thr = 0.3, padj_thr = 0.05, only_unique = TRUE, xlim = c(-1.5,1.5), ylim = c(0,4), aL = c(0, 0, 1, 1), lL = c('', '', 'Not significant', 'Significant')){
+  # Ensure we have valid data
+  if(nrow(df) == 0) {
+    stop("No data provided")
+  }
+  
+  # Handle case where uniques is empty or NULL
+  if(length(uniques) == 0) {
+    uniques <- character(0)
+  }
+  
+  # Create color vector - only for genes that exist in df
+  existing_uniques <- intersect(rownames(df), uniques)
+  colCustom <- rep("grey70", nrow(df))
+  names(colCustom) <- rownames(df)
+  
+  # Define conditions
+  is_sig <- df$adj.P.Val < padj_thr
+  is_high_fc <- abs(df$logFC) > lfc_thr
+  
+  # Color logic based on only_unique parameter
+  if(only_unique) {
+    # Original color scheme: only unique genes are red
+    colCustom[is_sig & !is_high_fc] <- "blue3"        # significant, low FC
+    colCustom[!is_sig & is_high_fc] <- "green3"       # high FC, not significant
+    colCustom[existing_uniques] <- "red3"             # unique genes (priority)
+    
+    # Determine which genes to label
+    genes_to_label <- existing_uniques
+  } else {
+    # Modified color scheme: all significant high FC genes are red
+    colCustom[is_sig & !is_high_fc] <- "blue3"        # significant, low FC
+    colCustom[!is_sig & is_high_fc] <- "green3"       # high FC, not significant
+    colCustom[is_sig & is_high_fc] <- "red3"          # significant AND high FC (priority)
+    
+    # Label unique genes AND all significant genes with high fold change
+    sig_high_fc_genes <- rownames(df)[is_sig & is_high_fc]
+    genes_to_label <- unique(c(existing_uniques, sig_high_fc_genes))
+  }
+  
+  # Check if we have any genes to label
+  has_significant_genes <- length(genes_to_label) > 0
+  
+  # If no significant genes, show a subtitle indicating this
+  subtitle_text <- if(!has_significant_genes) {
+    NULL
+  } else {
+    NULL
+  }
+  
+  # Adjust title if no significant genes
+  if(!has_significant_genes && title != "") {
+    title <- paste0(title, "*")
+  }
+  
+  cap_p <- 1e-10 
+  df <- df %>%
+  mutate(
+    adj.P.Val_capped = pmax(adj.P.Val, cap_p),
+    capped = adj.P.Val < cap_p
+  )
+   keyvals.shape <- ifelse(df$capped, 17, 19)
+  names(keyvals.shape) <- ifelse(df$capped, "Capped", "Not capped")
+    
+  p <- EnhancedVolcano(
+    df,
+    lab = rownames(df),
+    x = "logFC", y = "adj.P.Val_capped",
+    pCutoff = padj_thr, 
+    FCcutoff = lfc_thr,
+    shapeCustom = keyvals.shape, 
+    #selectLab = if(has_significant_genes) genes_to_label else character(0),  # No labels if no significant genes
+    col = c('darkgrey', 'darkgrey', 'darkgrey', 'red'),
+    colAlpha = 0.8,
+    title = title,
+    subtitle = subtitle_text,
+    xlab = bquote(~Log[2]~"fold change"),
+    ylab = bquote(-Log[10]~"adjusted P"),
+    xlim = xlim,
+    ylim = c(0, max(-log10(df$adj.P.Val_capped))),
+    pointSize = 3.5,           
+    labSize = if(has_significant_genes) 5.0 else 0,  # No labels if no significant genes
+    axisLabSize = 22,          
+    titleLabSize = 16,         
+    subtitleLabSize = 12,      # Subtitle for "no significant genes"
+    captionLabSize = 12,       
+    drawConnectors = TRUE,  
+    widthConnectors = 1.0,     
+    max.overlaps = Inf,
+    caption = NULL,
+    legendLabels = NULL,
+    legendPosition = NULL
+  ) + 
+  guides(color = guide_legend(override.aes = list(alpha = aL)))
+  
+  return(p)
+}
+
+logfc_threshold <- 0.3
+
+de_genes <- topTable(efit, coef = "low_vs_high", sort.by = "P", n = Inf) 
+de_genes <- de_genes[rownames(de_genes) %in% cd20_merged_df$gene, ]
+
+
+p <- ev_highlight_unique_large(de_genes, 
+                          c(), "",  only_unique = FALSE, lfc_thr = logfc_threshold,  
+                          xlim = c(-1,1), ylim = c(0,10), aL = c(0), lL = c('',  'Not significant', 'Significant'))  
+
+tiff("../../../result/Figure_3_Sox11/BLISS_VALIDATION/validation_sox11_low_high_20percentile_fig_3.tiff", units = "in", 
+     width = 6, height = 5, res = 600)
+p
+dev.off()
+
+
+png("../../../result/Figure_3_Sox11/BLISS_VALIDATION/validation_sox11_low_high_20percentile_fig_3.png", units = "in", 
+     width = 6, height = 5, res = 600)
+p
+dev.off()
+
+
+pdf("../../../result/Figure_3_Sox11/BLISS_VALIDATION/validation_sox11_low_high_20percentile_fig_3.pdf",
+     width = 8, height = 5)
+p
+dev.off()
+```
+
+```{r}
+excel_file <- "../../../result/Supplementary/tables/SOX11/DE_BLISS_res.xlsx"
+  
+openxlsx::createWorkbook()
+# load workbook
+#wb <- loadWorkbook(excel_file)
+wb <-createWorkbook()
+existing_sheets <- names(wb)
+  
+  
+models <- list(
+  CD20 = efit
+)
+
+filter.list <- list(
+  CD20 = cd20_merged_df$gene
+)
+
+coefs <- c("low_vs_high")
+
+for (i in seq_along(models)) {
+
+  for (coef in coefs) {
+    #save loadings
+    de_results_BvT <- topTable(models[[i]], coef=coef, number=Inf, sort.by="P")
+    
+    segname <- names(models)[i]
+
+    de_results_BvT <- de_results_BvT[rownames(de_results_BvT) %in% filter.list[[segname]], ]  
+
+    
+    #just grab the p val columns
+    df <- de_results_BvT %>% dplyr::select(logFC, AveExpr, P.Value, adj.P.Val) %>% round(5)
+    
+    segment <- names(models)[i]
+    
+    segmentName <- segment
+    
+    sheet_name <- paste0(segmentName, "-TME-", coef) 
+    sheet_name <- paste0("DEA - ", sheet_name)
+    
+    if(sheet_name %in% existing_sheets) {
+      cat("Removing existing sheet:", sheet_name, "\n")
+      removeWorksheet(wb, sheet_name)
+    }
+    
+    # Add new sheet
+    cat("Adding sheet:", sheet_name, "\n")
+    addWorksheet(wb, sheet_name)
+    
+    # Prepare and write data
+    df_export <- data.frame(
+      Feature = rownames(df),
+      df,
+      stringsAsFactors = FALSE
+    )
+    
+    # Write data
+    writeData(wb, sheet_name, df_export, startRow = 3, startCol = 1)
+    
+    # Add title
+    writeData(wb, sheet_name, 
+              "Table X", 
+              startRow = 1, startCol = 1)
+    
+    writeData(wb, sheet_name, 
+              "Description", 
+              startRow = 2, startCol = 1)
+      
+    writeData(wb, sheet_name, 
+              paste0("Differential Expression Analysis - TME - Segment: ", segment, " Contrast: ", coef), 
+              startRow = 2, startCol = 2)
+    
+    # Format headers
+    addStyle(wb, sheet_name,
+             style = createStyle(textDecoration = "bold", 
+                               fgFill = "#D3D3D3",
+                               border = "TopBottomLeftRight"),
+             rows = 3, cols = 1:ncol(df_export))
+    
+    
+    # Auto-adjust column widths
+    setColWidths(wb, sheet_name, 
+                 cols = c(1, 1:ncol(df_export)), 
+                 widths = "auto")
+    
+    # Format
+    addStyle(wb, sheet_name,
+             style = createStyle(textDecoration = "bold", 
+                               fgFill = "#D3D3D3"),
+             rows = 1, cols = 1:ncol(df_export))
+    
+    setColWidths(wb, sheet_name, cols = 1:ncol(df_export), widths = "auto")
+
+  } 
+}
+
+# Save workbook
+saveWorkbook(wb, excel_file, overwrite = TRUE)
+```
+
+# BLISS - Are genes (SOX11 high and low groups) the same in BLISS compared to MCL2/3 (CD20) correlation
+
+::: callout-note
+So here I correlate SOX11 gene expression with all other genes and highlight the genes that are significant in CD20 MCL2/3
+:::
+
+```{r}
+
+CD20.df.sig <- CD20.df %>% filter(adj.P.Val < 0.05) #MCL23
+
+```
+
+```{r, fig.height=12}
+# Define your target column and feature columns
+target_col <- "SOX11"
+feature_cols <- CD20.df.sig %>% filter(HUGOSymbol != "SOX11") %>% rownames()
+df <- exp.median
+
+# Calculate pairwise correlations
+correlations <- sapply(feature_cols, function(col) {
+  cor(df[[target_col]], df[[col]], use = "complete.obs", method = "pearson")
+})
+
+# Calculate p-values
+p_values <- sapply(feature_cols, function(col) {
+  cor.test(df[[target_col]], df[[col]])$p.value
+})
+
+# Calculate FDR-adjusted p-values (Benjamini-Hochberg method)
+p_values_fdr <- p.adjust(p_values, method = "fdr")
+
+# Calculate confidence intervals
+conf_intervals <- lapply(feature_cols, function(col) {
+  test_result <- cor.test(df[[target_col]], df[[col]])
+  c(lower = test_result$conf.int[1], upper = test_result$conf.int[2])
+})
+conf_intervals <- do.call(rbind, conf_intervals)
+
+
+# Create a results dataframe
+cor_results <- data.frame(
+  Feature = feature_cols,
+  Correlation = correlations,
+  P_value = p_values,
+  P_value_FDR = p_values_fdr,
+  Lower_CI = conf_intervals[, "lower"],
+  Upper_CI = conf_intervals[, "upper"],
+  Significant_raw = ifelse(p_values < 0.05, "Yes", "No"),
+  Significant_FDR = ifelse(p_values_fdr < 0.05, "Yes", "No"),
+  Direction = ifelse(correlations > 0, "Positive", "Negative"),
+  Strength = cut(abs(correlations), 
+                 breaks = c(0, 0.3, 0.5, 0.7, 1), 
+                 labels = c("Weak", "Moderate", "Strong", "Very Strong"))
+)
+
+# Add significance stars based on FDR-adjusted p-values
+cor_results$Signif_Label_raw <- ifelse(cor_results$P_value < 0.001, "***",
+                                       ifelse(cor_results$P_value < 0.01, "**",
+                                              ifelse(cor_results$P_value < 0.05, "*", "ns")))
+
+cor_results$Signif_Label_FDR <- ifelse(cor_results$P_value_FDR < 0.001, "***",
+                                       ifelse(cor_results$P_value_FDR < 0.01, "**",
+                                              ifelse(cor_results$P_value_FDR < 0.05, "*", "ns")))
+
+
+
+
+#  LOLLIPOP PLOT
+
+
+# Sort by correlation value
+cor_results <- cor_results %>%
+  arrange(Correlation) 
+
+# Create factor for ordering
+cor_results$Feature <- factor(cor_results$Feature, levels = cor_results$Feature)
+
+
+pos_features <- CD20.df.sig %>% filter(logFC > 0.) %>% rownames()
+neg_features <- CD20.df.sig %>% filter(logFC < 0.)  %>% rownames()
+
+# Add a grouping column to cor_results
+cor_results <- cor_results %>%
+  mutate(Label_Group = case_when(
+    Feature %in% pos_features & P_value_FDR < 0.05 ~ "Positive Group (sig)",
+    Feature %in% neg_features & P_value_FDR < 0.05 ~ "Negative Group (sig)",
+    TRUE ~ "Other"
+  ))
+
+# lollipop plot
+p1 <- ggplot(cor_results, aes(x = Feature, y = Correlation)) +
+  geom_segment(aes(x = Feature, xend = Feature, y = 0, yend = Correlation, color = Direction),
+               size = 1.2) +
+  geom_point(aes(color = Direction, size = abs(Correlation))) +
+  # Add invisible points for legend
+  geom_point(aes(shape = Label_Group), alpha = 0, size = 0) +
+  # Add significance stars
+  geom_text(aes(label = Signif_Label_FDR, 
+                y = Correlation + sign(Correlation) * 0.08),
+            size = 4, fontface = "bold") +
+  scale_color_manual(values = c("Positive" = "#D55E00", "Negative" = "#0072B2"),
+                     name = "Correlation\nDirection") +
+  scale_shape_manual(values = c("Positive Group (sig)" = 15, 
+                                "Negative Group (sig)" = 15, 
+                                "Other" = 15),
+                     name = expression(Sox11^"low"~regulated~genes), 
+                     labels = c("Positive Group (sig)" = "Upregulated", 
+                               "Negative Group (sig)" = "Downregulated", 
+                               "Other" = "Other"),
+                     guide = guide_legend(override.aes = list(
+                       alpha = 1, 
+                       size = 4,
+                       color = c("#E63946", "black", "#2A9D8F")
+                     ))) +
+  scale_size_continuous(range = c(3, 8), name = "Abs(Correlation)") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray40") +
+  coord_flip() +
+  theme_minimal(base_size = 12) +
+  labs(
+    title = paste("Correlations with", target_col),
+    subtitle = "FDR-adjusted: * q < 0.05, ** q < 0.01, *** q < 0.001",
+    x = "Features",
+    y = "Correlation Coefficient"
+  ) +
+  theme(
+    plot.title = element_text(face = "bold", size = 16),
+    plot.subtitle = element_text(size = 11, color = "gray40"),
+    legend.position = "right",
+    panel.grid.major.y = element_line(color = "gray90"),
+    panel.grid.minor = element_blank(),
+    axis.text.y = element_text(
+      size = 10,
+      color = ifelse(cor_results$Feature %in% pos_features & cor_results$P_value_FDR < 0.05, "#E63946",
+                     ifelse(cor_results$Feature %in% neg_features & cor_results$P_value_FDR < 0.05, "#2A9D8F",
+                            "black")),
+      face = ifelse(cor_results$Feature %in% c(pos_features, neg_features), "bold", "plain")
+    ),
+    axis.text.x = element_text(size = 10)
+  )
+
+pdf("../../../result/Figure_3_Sox11/BLISS_VALIDATION/pairwise_corr_top_genes_against_sox11_CD20_fig_S.pdf", height = 12, width = 10)
+p1
+dev.off()
+
+tiff("../../../result/Figure_3_Sox11/BLISS_VALIDATION/pairwise_corr_top_genes_against_sox11_CD20.tiff", units = "in", height = 12, width = 10, res = 600)
+p1
+dev.off()
+
+png("../../../result/Figure_3_Sox11/BLISS_VALIDATION/pairwise_corr_top_genes_against_sox11_CD20.png", units = "in", height = 12, width = 10, res = 600)
+p1
+dev.off()
+
+p1
+```
+
+# Session info
+
+```{r}
+sessionInfo()
+```
